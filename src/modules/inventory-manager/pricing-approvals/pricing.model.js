@@ -3,6 +3,7 @@ import {
   notifyPriceApprovalResolved,
   notifyPosPriceSuperseded,
 } from '../../notifications/notifications.service.js'
+import { syncOpenLayersToPrice } from '../control/layerPrice.js'
 import { broadcastSyncRequired } from '../../sync/syncHub.js'
 
 function httpError(status, message) {
@@ -166,6 +167,7 @@ export async function resolveApprovals(tenantId, { ids, action, userId, branchId
            WHERE tenant_id = $1 AND id = $2 AND branch_id = $3`,
           [productId, bId, originalPrice],
         )
+        await syncOpenLayersToPrice(client, tenantId, productId, originalPrice)
       }
       const { rows: p } = await tenantClientQuery(
         client,

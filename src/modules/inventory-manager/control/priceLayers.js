@@ -149,6 +149,8 @@ async function promoteFrontPrice(client, tenantId, productId) {
         purchase_price = COALESCE($4::numeric, purchase_price),
         updated_at = now()
       WHERE tenant_id = $1 AND id = $2
+        AND (selling_price IS DISTINCT FROM $3::numeric
+          OR purchase_price IS DISTINCT FROM COALESCE($4::numeric, purchase_price))
     `,
     [productId, rows[0].sellingPrice, rows[0].purchasePrice],
   )
