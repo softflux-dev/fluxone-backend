@@ -4,6 +4,7 @@
 // Read next: sync.errors.js (codes), sync.mapper.js (POS response shape), docs/SYNC_FLOW.md.
 
 import { tenantClientQuery, tenantQuery, withTransaction } from '../../config/db.js'
+import { syncOpenLayersToPrice } from '../inventory-manager/control/layerPrice.js'
 import {
   notifyImAndBmOfPosPriceChange,
   notifyPosPriceSuperseded,
@@ -713,7 +714,7 @@ export async function ingestProductPriceUpdate(client, tenantId, syncEvent) {
         branch_id AS "branchId",
         name,
         variant_label AS "variantLabel",
-        updated_at AS "updatedAt"
+        COALESCE(price_updated_at, '-infinity'::timestamptz) AS "priceUpdatedAt"
       FROM products
       WHERE tenant_id = $1
         AND id = $2
@@ -732,10 +733,11 @@ export async function ingestProductPriceUpdate(client, tenantId, syncEvent) {
     })
   }
 
-  // Optional stale guard: cloud newer than POS timestamp → skip overwrite
-  if (payload.updatedAt && product.updatedAt) {
+  // Last write wins: skip only when the cloud SELLING PRICE itself changed after the POS edit
+  // (stock / discount / status edits must not make a POS price look stale).
+  if (payload.updatedAt) {
     const posTs = Date.parse(payload.updatedAt)
-    const cloudTs = new Date(product.updatedAt).getTime()
+    const cloudTs = new Date(product.priceUpdatedAt).getTime()
     if (Number.isFinite(posTs) && Number.isFinite(cloudTs) && cloudTs > posTs) {
       await recordPosPriceChange(client, tenantId, {
         branchId,
@@ -806,6 +808,7 @@ export async function ingestProductPriceUpdate(client, tenantId, syncEvent) {
       details: { productId: payload.productId, branchId },
     })
   }
+  await syncOpenLayersToPrice(client, tenantId, updated.productId, updated.sellingPrice)
 
   // Tell IM + BM about the POS price change (after commit; awareness only, no approval yet)
   if (Number(product.sellingPrice) !== Number(updated.sellingPrice)) {

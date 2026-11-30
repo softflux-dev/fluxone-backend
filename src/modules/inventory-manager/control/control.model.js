@@ -3,6 +3,7 @@ import { CONTROL_SOURCES, MOVEMENT_TYPES, PRODUCT_TYPES } from '../../../config/
 import { notifyInventoryManagersOfDailyItemOutOfStock } from '../../notifications/notifications.service.js'
 import { supersedePendingPriceChanges } from '../pricing-approvals/pricing.model.js'
 import { broadcastSyncRequired } from '../../sync/syncHub.js'
+import { syncOpenLayersToPrice } from './layerPrice.js'
 import {
   applyPriceLayersForMovement,
   shouldKeepExistingStockPrice,
@@ -1583,6 +1584,7 @@ export async function updateDailyPrice(
     if (row) {
       // daily price saved: pending POS prices lose (IM is newer) and POS gets a sync signal
       if (sellingPrice != null && before && Number(before.sellingPrice) !== Number(row.sellingPrice)) {
+        await syncOpenLayersToPrice(client, tenantId, productId, row.sellingPrice)
         await supersedePendingPriceChanges(client, tenantId, {
           productId,
           branchId: row.branchId || branchId,

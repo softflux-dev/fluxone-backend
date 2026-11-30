@@ -11,6 +11,7 @@ import {
 import { notifyBranchManagersOfCustomVariants } from '../../notifications/notifications.service.js'
 import { supersedePendingPriceChanges } from '../pricing-approvals/pricing.model.js'
 import { broadcastSyncRequired } from '../../sync/syncHub.js'
+import { syncOpenLayersToPrice } from '../control/layerPrice.js'
 import {
   applyBundleAssembleDelta,
   loadBundleRecipe,
@@ -2203,6 +2204,7 @@ if (qtyChanging && !becomingInactive) {
         const currency = await getTenantCurrencyCode(tenantId)
         if (payload.sellingPrice !== undefined && newSell !== oldSell) {
           // IM price is newer than any pending POS change (Last Write Wins) + tell POS to sync
+          await syncOpenLayersToPrice(client, tenantId, id, newSell)
           await supersedePendingPriceChanges(client, tenantId, {
             productId: id,
             branchId: existing.branchId || null,
