@@ -5,6 +5,7 @@ import {
   finalPriceFromSelling,
 } from '../../../utils/pricing.util.js'
 import { findOrCreateTaxByRate } from '../../../utils/tax.util.js'
+import { broadcastSyncRequired } from '../../sync/syncHub.js'
 import { normalizeImageUrl } from '../../../utils/uploadUrl.util.js'
 
 // as per company code policy — Final matches IM/POS: selling − discount + tax
@@ -425,6 +426,15 @@ export async function bulkSetTaxPercent(tenantId, productIds, taxPercent) {
       `,
       [uniqueIds],
     )
+
+    // Tax change = price change for POS: bump updated_at so delta sync re-pulls these products
+    await tenantClientQuery(
+      client,
+      tenantId,
+      `UPDATE products SET updated_at = now() WHERE tenant_id = $1 AND id = ANY($2::uuid[])`,
+      [uniqueIds],
+    )
+    ;(client.afterCommit ||= []).push(() => broadcastSyncRequired(tenantId, null, 'price'))
 
     // 0% = tax-exempt (no product_taxes rows)
     if (rate === 0) {
