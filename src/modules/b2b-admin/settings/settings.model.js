@@ -1,4 +1,5 @@
 import { tenantQuery } from '../../../config/db.js'
+import { broadcastSyncRequired } from '../../sync/syncHub.js'
 import {
   DEFAULT_CURRENCY,
   normalizeCurrency,
@@ -368,6 +369,8 @@ export async function updateCurrencySettings(tenantId, { defaultCurrency, rateTo
       `,
       [from, next, ratesToPkr[next] ?? resolvedRate, productsConverted, userId],
     )
+    // converted prices + new currency label reach every POS right away
+    broadcastSyncRequired(tenantId, null, 'currency')
   }
 
   // First successful Admin Save locks default currency permanently (API)
