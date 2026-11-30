@@ -520,8 +520,8 @@ async function validateBundleItemsStock(
        AND bi.product_id = p.id
       WHERE p.tenant_id = $1 AND p.id = ANY($3::uuid[])
     `,
-    [tenantId, branchId, ids],
-  )
+    [branchId, ids],
+    )
   const stockById = new Map(rows.map((row) => [String(row.productId), row]))
   for (const item of bundleItems) {
     const stock = stockById.get(String(item.itemId))

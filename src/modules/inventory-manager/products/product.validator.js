@@ -102,7 +102,11 @@ function sellingGtePurchase(purchase, selling) {
   if (purchase == null || selling == null) return true
   return Number(selling) >= Number(purchase)
 }
-
+// Create only: empty / 0 selling price is allowed — createProduct auto-calculates it from default Profit %
+function sellingGtePurchaseOrAuto(purchase, selling) {
+  if (!selling) return true
+  return sellingGtePurchase(purchase, selling)
+}
 const variantSkuSchema = z
   .object({
     label: z.string().min(1),
@@ -111,7 +115,7 @@ const variantSkuSchema = z
     // Optional — server generates when omitted (same as single-item create)
     barcode: z.string().min(1).optional(),
     purchasePrice: moneyField,
-    sellingPrice: moneyField,
+    sellingPrice: moneyField.optional(),
     quantity: z.coerce.number().int().nonnegative().optional().default(0),
     reorderPoint: z.coerce.number().int().nonnegative().optional(),
     dailyPriceChange: optionalBool,
@@ -123,7 +127,7 @@ const variantSkuSchema = z
       .default(PRODUCT_STATUS.ACTIVE),
     parts: z.array(variantPartSchema).min(1),
   })
-  .refine((row) => sellingGtePurchase(row.purchasePrice, row.sellingPrice), {
+  .refine((row) => sellingGtePurchaseOrAuto(row.purchasePrice, row.sellingPrice), {
     message: 'Selling price must be greater than or equal to purchase price',
     path: ['sellingPrice'],
   })
@@ -224,7 +228,7 @@ export const createProductSchema = z
     ({ body }) =>
       body.type === PRODUCT_TYPES.VARIANT ||
       body.type === PRODUCT_TYPES.BUNDLE ||
-      sellingGtePurchase(body.purchasePrice, body.sellingPrice),
+      sellingGtePurchaseOrAuto(body.purchasePrice, body.sellingPrice),
     {
       message: 'Selling price must be greater than or equal to purchase price',
       path: ['body', 'sellingPrice'],
@@ -324,7 +328,7 @@ const variantSkuUpdateSchema = z
     // Optional for new child SKUs — server generates when omitted
     barcode: z.string().min(1).optional(),
     purchasePrice: moneyField,
-    sellingPrice: moneyField,
+    sellingPrice: moneyField.optional(),
     // Opening stock only for NEW child SKUs (existing stock via Control)
     quantity: z.coerce.number().int().nonnegative().optional(),
     reorderPoint: z.coerce.number().int().nonnegative().optional(),
@@ -334,7 +338,7 @@ const variantSkuUpdateSchema = z
     status: z.enum([PRODUCT_STATUS.ACTIVE, PRODUCT_STATUS.INACTIVE]).optional(),
     parts: z.array(variantPartSchema).min(1),
   })
-  .refine((row) => sellingGtePurchase(row.purchasePrice, row.sellingPrice), {
+  .refine((row) => sellingGtePurchaseOrAuto(row.purchasePrice, row.sellingPrice), {
     message: 'Selling price must be greater than or equal to purchase price',
     path: ['sellingPrice'],
   })
