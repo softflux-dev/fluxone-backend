@@ -16,6 +16,7 @@ const AUTH_USER_SELECT = `
     r.slug AS role,
     t.slug AS "tenantSlug",
     t.name AS "tenantName",
+    t.logo_url AS "tenantLogoUrl",
     COALESCE(t.default_currency, 'PKR') AS "defaultCurrency",
     b.name AS "branchName",
     b.status AS "branchStatus",

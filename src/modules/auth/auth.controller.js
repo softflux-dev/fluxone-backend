@@ -31,7 +31,7 @@ import {
 import { listBranchesForLookup } from '../inventory-manager/lookups/lookup.model.js'
 import { ROLES, BCRYPT_COST } from '../../config/constants.js'
 import { fail, failFromError, success } from '../../utils/response.util.js'
-import { resolveUploadUrl } from '../../utils/uploadUrl.util.js'
+import { normalizeImageUrl, resolveUploadUrl } from '../../utils/uploadUrl.util.js'
 import {
   clearLoginFailures,
   isLoginLocked,
@@ -48,6 +48,7 @@ function publicUser(user) {
     tenantId: user.tenantId,
     tenantSlug: user.tenantSlug || null,
     tenantName: user.tenantName || null,
+    tenantLogoUrl: normalizeImageUrl(user.tenantLogoUrl),
     defaultCurrency: user.defaultCurrency || 'PKR',
     branchId: user.branchId,
     branchName: user.branchName || null,
