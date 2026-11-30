@@ -662,8 +662,8 @@ async function resolveTenantTaxProfitDefaults(client, tenantId) {
 // only Admin default rate (Apply Default Tax) or explicit exempt (taxIds: []).
 function assertImTaxPercentAllowed(taxPercent, defaultTax) {
   if (taxPercent === undefined || taxPercent === null) return
-  const rate = Math.round(Number(taxPercent))
-  const def = Math.round(Number(defaultTax) || 0)
+  const rate = Math.round(Number(taxPercent) * 100) / 100
+  const def = Math.round((Number(defaultTax) || 0) * 100) / 100
   if (!Number.isFinite(rate)) {
     throw httpError(422, 'Invalid tax percentage')
   }
