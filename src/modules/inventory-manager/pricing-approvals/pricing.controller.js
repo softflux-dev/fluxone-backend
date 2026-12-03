@@ -5,9 +5,18 @@ import { failFromError, success } from '../../../utils/response.util.js'
 export async function approvalsList(req, res) {
   try {
     const { tenantId, branchId } = resolveInventoryScope(req)
+    const query = req.validated?.query || {}
     const items = await listApprovals(tenantId, {
       branchId,
-      status: req.validated?.query?.status || 'pending',
+      status: query.status || 'pending',
+      q: query.q || null,
+      from: query.from || null,
+      to: query.to || null,
+      categoryId: query.categoryId || null,
+      subcategoryId: query.subcategoryId || null,
+      productId: query.productId || null,
+      variantTypeId: query.variantTypeId || null,
+      variantValueId: query.variantValueId || null,
     })
     return success(res, { items, count: items.length })
   } catch (err) {

@@ -7,6 +7,14 @@ export const listApprovalsSchema = z.object({
   query: z.object({
     status: z.enum(['pending', 'approved', 'rejected', 'superseded']).optional(),
     branchId: z.string().uuid().optional(),
+    q: z.string().trim().max(200).optional(),
+    from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    categoryId: z.string().uuid().optional(),
+    subcategoryId: z.string().uuid().optional(),
+    productId: z.string().uuid().optional(),
+    variantTypeId: z.string().uuid().optional(),
+    variantValueId: z.string().uuid().optional(),
   }),
 })
 
