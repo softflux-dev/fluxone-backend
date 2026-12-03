@@ -1,4 +1,5 @@
 import bcrypt from 'bcryptjs'
+import { z } from 'zod'
 import {
   createStaffUser,
   deleteStaff,
@@ -33,6 +34,7 @@ import { paginatedResult } from '../../../utils/pagination.util.js'
 import { resolveUploadUrl } from '../../../utils/uploadUrl.util.js'
 import { reallocateStaffHardware } from './hardwareAllocation.model.js'
 import { writeAdminActivity } from '../../../utils/adminActivityLog.util.js'
+import { sendEmailUpdatedNotifications } from '../../../mail/emailUpdated.service.js'
 import { notifyEmailChanged } from '../../notifications/notifications.service.js'
 
 function roleLabel(role) {
@@ -238,6 +240,9 @@ export async function patchStaff(req, res) {
     // Only when the identity actually changes; excludes this user's own row
     const emailChanged = body.email && body.email.toLowerCase() !== String(before?.email || '').toLowerCase()
     const contactChanged = contactEmail && contactEmail.toLowerCase() !== String(before?.contactEmail || '').toLowerCase()
+    if (emailChanged && before && before.role !== ROLES.CASHIER && !z.string().email().safeParse(body.email).success) {
+      return fail(res, 'Enter a valid email address', 422)
+    }
     if (before && (emailChanged || contactChanged)) {
       await assertIdentityAvailable(dbQuery, {
         loginId: emailChanged ? body.email : null,
@@ -318,6 +323,14 @@ export async function patchStaff(req, res) {
       } catch (notifyErr) {
         console.error('Inventory Manager email-change notification failed:', notifyErr.message)
       }
+      // Email notices are about the edited IM (row), never the acting BM
+      await sendEmailUpdatedNotifications(req.tenantId, {
+        userName: row.fullName || before?.fullName,
+        role: ROLES.INVENTORY_MANAGER,
+        branchName: await getBranchName(req.tenantId, row.branchId || before?.branchId),
+        oldEmail: before?.email,
+        newEmail: row.email,
+      })
     }
 
     return success(
