@@ -38,6 +38,9 @@ import {
   recordLoginFailure,
 } from '../../services/authLockout.service.js'
 import { notifyEmailChanged } from '../notifications/notifications.service.js'
+import { sendEmailUpdatedNotifications } from '../../mail/emailUpdated.service.js'
+import { assertIdentityAvailable } from '../../utils/identity.util.js'
+import { query as dbQuery } from '../../config/db.js'
 
 function publicUser(user) {
   return {
@@ -249,6 +252,11 @@ export async function updateMe(req, res) {
       }
     }
 
+    // Login IDs are one identity space across tenants — reject clashes before writing
+    if (loginId && loginId.toLowerCase() !== String(oldEmail || '').toLowerCase()) {
+      await assertIdentityAvailable(dbQuery, { loginId, excludeUserId: req.user.id })
+    }
+
     if (fullName || loginId || imageUrl) {
       const updated = await updateAuthProfile(req.user.id, req.tenantId, {
         fullName,
@@ -289,6 +297,15 @@ export async function updateMe(req, res) {
   } catch (notifyErr) {
     console.error('Self-profile email-change notification failed:', notifyErr.message)
   }
+
+  // Email notices (new address + tenant Admin); no-ops unless a BM/IM email really changed.
+  await sendEmailUpdatedNotifications(req.tenantId, {
+    userName: user.fullName,
+    role: user.role,
+    branchName: user.branchName,
+    oldEmail,
+    newEmail: user.email,
+  })
 
   return success(res, {
     ...publicUser(user),

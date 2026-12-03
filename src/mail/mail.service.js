@@ -1,5 +1,9 @@
 import nodemailer from 'nodemailer'
 import { buildLoginCredentialsEmail } from './templates/login.email.js'
+import {
+  buildEmailUpdatedEmail,
+  buildAdminEmailUpdatedNotification,
+} from './templates/emailUpdated.js'
 import { buildPasswordResetOtpEmail } from './templates/password-reset-otp.email.js'
 import {
   buildPurchaseOrderInvoiceEmail,
@@ -125,5 +129,16 @@ export async function sendPurchaseOrderInvoiceSentBmEmail(payload) {
 // Password reset OTP (non-blocking; SMTP na ho to stub)
 export async function sendPasswordResetOtpEmail(payload) {
   const { subject, text, html } = buildPasswordResetOtpEmail(payload)
+  return sendMail({ to: payload.toEmail, subject, text, html })
+}
+
+// Email-change notices (no secrets in payload). Delivery failure never throws — update already committed.
+export async function sendEmailUpdatedEmail(payload) {
+  const { subject, text, html } = buildEmailUpdatedEmail(payload)
+  return sendMail({ to: payload.newEmail, subject, text, html })
+}
+
+export async function sendAdminEmailUpdatedEmail(payload) {
+  const { subject, text, html } = buildAdminEmailUpdatedNotification(payload)
   return sendMail({ to: payload.toEmail, subject, text, html })
 }
