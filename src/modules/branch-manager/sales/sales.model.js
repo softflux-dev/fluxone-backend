@@ -22,6 +22,7 @@ export async function listSales(tenantId, filters = {}) {
       s.paid_amount AS "paidAmount",
       s.return_amount AS "returnAmount",
       s.status,
+      u.full_name AS \"cashierName\",
       COALESCE(s.currency, 'PKR') AS currency,
       COALESCE(
         json_agg(
@@ -45,6 +46,7 @@ export async function listSales(tenantId, filters = {}) {
         '[]'
       ) AS "items"
     FROM sales s
+    LEFT JOIN users u ON u.id = s.staff_id AND u.tenant_id = s.tenant_id
     LEFT JOIN sale_items si ON si.sale_id = s.id AND si.tenant_id = s.tenant_id
     LEFT JOIN products p ON p.id = si.product_id AND p.tenant_id = si.tenant_id
     WHERE s.tenant_id = $1
@@ -125,7 +127,7 @@ export async function listSales(tenantId, filters = {}) {
     )`
   }
 
-  query += ` GROUP BY s.id ORDER BY s.sold_at DESC`
+  query += ` GROUP BY s.id, u.full_name ORDER BY s.sold_at DESC`
 
   const { rows } = await tenantQuery(tenantId, query, params)
   // Sale-level tag: pending | approved | rejected | superseded when any line sold at a disputed POS price

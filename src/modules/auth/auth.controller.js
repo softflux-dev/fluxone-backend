@@ -55,6 +55,8 @@ function publicUser(user) {
     closingTime: user.closingTime || null,
     workingDays: Array.isArray(user.workingDays) ? user.workingDays : [],
     imageUrl: user.imageUrl || null,
+    logoUrl: user.logoUrl || null,
+    contactPhone: user.contactPhone || null,
   }
 }
 
