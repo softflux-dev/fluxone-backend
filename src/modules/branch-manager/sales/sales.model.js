@@ -33,6 +33,9 @@ export async function listSales(tenantId, filters = {}) {
             'quantity', si.quantity,
             'unitPrice', si.unit_price,
             'lineTotal', si.line_total,
+            'discountAmount', si.discount_amount,
+            'taxAmount', si.tax_amount,
+            'isReturned', si.is_returned,
             'isExchange', si.is_exchange,
             'priceDispute', (
               SELECT pc.status FROM pos_price_changes pc
