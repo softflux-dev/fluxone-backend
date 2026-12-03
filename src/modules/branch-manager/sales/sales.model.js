@@ -28,7 +28,8 @@ export async function listSales(tenantId, filters = {}) {
         json_agg(
           json_build_object(
             'id', si.id,
-            'name', p.name,
+            'name', COALESCE(parent.name, p.name),
+            'variantLabel', NULLIF(trim(p.variant_label), ''),
             'quantity', si.quantity,
             'unitPrice', si.unit_price,
             'lineTotal', si.line_total,
@@ -49,6 +50,7 @@ export async function listSales(tenantId, filters = {}) {
     LEFT JOIN users u ON u.id = s.staff_id AND u.tenant_id = s.tenant_id
     LEFT JOIN sale_items si ON si.sale_id = s.id AND si.tenant_id = s.tenant_id
     LEFT JOIN products p ON p.id = si.product_id AND p.tenant_id = si.tenant_id
+    LEFT JOIN products parent ON parent.id = p.parent_id AND parent.tenant_id = p.tenant_id
     WHERE s.tenant_id = $1
   `
   const params = []
