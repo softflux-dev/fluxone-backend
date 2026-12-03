@@ -5,6 +5,7 @@ import {
 } from '../../notifications/notifications.service.js'
 import { syncOpenLayersToPrice } from '../control/layerPrice.js'
 import { broadcastSyncRequired } from '../../sync/syncHub.js'
+import { normalizeImageUrl } from '../../../utils/uploadUrl.util.js'
 
 function httpError(status, message) {
   const error = new Error(message)
@@ -78,8 +79,22 @@ export async function supersedePendingPriceChanges(
   }
 }
 
-// One row per product + branch: earliest old price -> latest new price, with sales in that window.
-export async function listApprovals(tenantId, { branchId, status = 'pending' }) {
+// One row per product + branch: earliest old price -> latest new price, with sales at new price.
+export async function listApprovals(
+  tenantId,
+  {
+    branchId,
+    status = 'pending',
+    q = null,
+    from = null,
+    to = null,
+    categoryId = null,
+    subcategoryId = null,
+    productId = null,
+    variantTypeId = null,
+    variantValueId = null,
+  },
+) {
   const { rows } = await tenantQuery(
     tenantId,
     `
@@ -88,6 +103,7 @@ export async function listApprovals(tenantId, { branchId, status = 'pending' }) 
                (array_agg(pc.id ORDER BY pc.changed_at DESC))[1] AS id,
                (array_agg(pc.old_price ORDER BY pc.changed_at ASC))[1] AS old_price,
                (array_agg(pc.new_price ORDER BY pc.changed_at DESC))[1] AS new_price,
+               (array_agg(pc.changed_by_user_id ORDER BY pc.changed_at DESC))[1] AS changed_by_user_id,
                (array_agg(pc.changed_by_name ORDER BY pc.changed_at DESC))[1] AS changed_by,
                (array_agg(pc.device_id ORDER BY pc.changed_at DESC))[1] AS device_id,
                MIN(pc.changed_at) AS first_changed_at,
@@ -101,28 +117,72 @@ export async function listApprovals(tenantId, { branchId, status = 'pending' }) 
       )
       SELECT g.id, g.product_id AS "productId", g.branch_id AS "branchId",
              p.name, p.variant_label AS "variantLabel", p.item_code AS "itemCode",
-             p.image_url AS "imageUrl",
+             p.type AS "productType", p.image_url AS "imageUrl",
              g.old_price AS "oldPrice", g.new_price AS "newPrice",
-             g.changed_by AS "changedBy", g.device_id AS "deviceId",
+             COALESCE(g.changed_by, u.full_name) AS "changedBy",
+             r.name AS "changedByRole",
+             COALESCE(d.name, st.designation) AS "changedByDesignation",
+             g.device_id AS "deviceId",
              g.first_changed_at AS "firstChangedAt", g.changed_at AS "changedAt",
              g.change_count::int AS "changeCount",
              COALESCE(sales.qty, 0) AS "unitsSold",
              COALESCE(sales.cnt, 0)::int AS "salesCount"
       FROM grp g
       JOIN products p ON p.id = g.product_id AND p.tenant_id = $1
+      LEFT JOIN users u ON u.id = g.changed_by_user_id AND u.tenant_id = $1
+      LEFT JOIN roles r ON r.id = u.role_id
+      LEFT JOIN staff st ON st.user_id = u.id AND st.tenant_id = $1
+      LEFT JOIN designations d ON d.id = st.designation_id
       LEFT JOIN LATERAL (
         SELECT SUM(si.quantity) AS qty, COUNT(DISTINCT s.id) AS cnt
         FROM sales s
         JOIN sale_items si ON si.sale_id = s.id AND si.tenant_id = s.tenant_id
         WHERE s.tenant_id = $1 AND s.branch_id = g.branch_id AND si.product_id = g.product_id
-          AND s.sold_at >= g.first_changed_at
+          AND s.status NOT IN ('void', 'refunded')
+          AND si.is_exchange = false
+          AND s.sold_at >= g.changed_at
           AND (g.resolved_at IS NULL OR s.sold_at < g.resolved_at)
       ) sales ON true
+      WHERE ($4::text IS NULL OR p.name ILIKE '%' || $4 || '%' OR p.item_code ILIKE '%' || $4 || '%' OR p.barcode ILIKE '%' || $4 || '%' OR COALESCE(g.changed_by, u.full_name, '') ILIKE '%' || $4 || '%')
+        AND ($5::date IS NULL OR g.changed_at >= $5::date)
+        AND ($6::date IS NULL OR g.changed_at < ($6::date + interval '1 day'))
+        AND ($7::uuid IS NULL OR p.category_id = $7)
+        AND ($8::uuid IS NULL OR p.subcategory_id = $8)
+        AND ($9::uuid IS NULL OR p.id = $9 OR p.parent_id = $9)
+        AND (
+          $10::uuid IS NULL
+          OR EXISTS (
+            SELECT 1 FROM product_variant_options pvo
+            WHERE pvo.product_id = p.id AND pvo.tenant_id = $1 AND pvo.variant_type_id = $10
+          )
+        )
+        AND (
+          $11::uuid IS NULL
+          OR EXISTS (
+            SELECT 1 FROM product_variant_options pvo
+            WHERE pvo.product_id = p.id AND pvo.tenant_id = $1 AND pvo.variant_value_id = $11
+          )
+        )
       ORDER BY g.changed_at DESC
     `,
-    [branchId || null, status],
+    [
+      branchId || null,
+      status,
+      q || null,
+      from || null,
+      to || null,
+      categoryId || null,
+      subcategoryId || null,
+      productId || null,
+      variantTypeId || null,
+      variantValueId || null,
+    ],
   )
-  return rows
+  return rows.map((row) => ({
+    ...row,
+    imageUrl: normalizeImageUrl(row.imageUrl),
+    unitsSold: Number(row.unitsSold || 0),
+  }))
 }
 
 // Bulk approve/reject by representative ids. Approve keeps the live price; reject reverts it immediately.
