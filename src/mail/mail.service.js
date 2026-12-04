@@ -135,7 +135,7 @@ export async function sendPasswordResetOtpEmail(payload) {
 // Email-change notices (no secrets in payload). Delivery failure never throws — update already committed.
 export async function sendEmailUpdatedEmail(payload) {
   const { subject, text, html } = buildEmailUpdatedEmail(payload)
-  return sendMail({ to: payload.newEmail, subject, text, html })
+  return sendMail({ to: payload.audience === 'old' ? payload.oldEmail : payload.newEmail, subject, text, html })
 }
 
 export async function sendAdminEmailUpdatedEmail(payload) {

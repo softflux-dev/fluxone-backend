@@ -14,10 +14,11 @@ import {
 import { sendLoginCredentialsEmail } from '../../../mail/mail.service.js'
 import { loginAppUrl } from '../../../utils/loginUrl.util.js'
 import { resolveUploadUrl } from '../../../utils/uploadUrl.util.js'
-import { BCRYPT_COST } from '../../../config/constants.js'
+import { BCRYPT_COST, ROLES } from '../../../config/constants.js'
 import { fail, success, failFromError } from '../../../utils/response.util.js'
 import { paginatedResult } from '../../../utils/pagination.util.js'
 import { writeAdminActivity } from '../../../utils/adminActivityLog.util.js'
+import { sendEmailUpdatedNotifications } from '../../../mail/emailUpdated.service.js'
 import { notifyEmailChanged } from '../../notifications/notifications.service.js'
 
 function normalizeManager(body) {
@@ -204,6 +205,12 @@ export async function patchBranch(req, res) {
   } catch (notifyErr) {
     console.error('Branch Manager email-change notification failed:', notifyErr.message)
   }
+  // Admin is the actor here: BM gets new+old notices, no admin notice, no password change.
+  await sendEmailUpdatedNotifications(
+    req.tenantId,
+    { userName: row.manager?.name, role: ROLES.BRANCH_MANAGER, branchName: row.name, oldEmail: oldManagerEmail, newEmail: row.manager?.email },
+    { notifyAdmins: false },
+  )
 
   return success(res, row)
 }

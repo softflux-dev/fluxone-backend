@@ -26,24 +26,44 @@ async function companyName(tenantId) {
   return rows[0]?.name || null
 }
 
+// shortcut: in-memory retries — lost if the process restarts mid-retry; move to a DB outbox if that ever matters.
+const RETRY_DELAYS_MS = [5_000, 30_000]
+
+// sendMail never throws: it returns { sent:false, error } on failure (stubbed = SMTP not configured, don't retry).
+async function sendWithRetry(send, delays) {
+  for (let attempt = 0; ; attempt++) {
+    const r = await send().catch((e) => ({ sent: false, error: e?.message }))
+    if (r?.sent || r?.stubbed) return r
+    if (attempt >= delays.length) {
+      console.error('[mail] email-updated notice gave up:', r?.error)
+      return r
+    }
+    await new Promise((resolve) => setTimeout(resolve, delays[attempt]))
+  }
+}
+
 /**
- * Call only AFTER the DB update committed. Sends 1 confirmation (new address) + 1 per tenant Admin.
- * Skips unless role is BM/IM and the email really changed. Never throws.
+ * Call only AFTER the DB update committed. Sends 1 confirmation (new address) + 1 notice (old address)
+ * + 1 per tenant Admin (unless notifyAdmins=false). Skips unless role is BM/IM and the email really changed.
+ * Never throws. Resolves once recipients are resolved; delivery (with retries) continues in the background
+ * so the HTTP response never waits on SMTP. Returns { delivered } (a promise) for tests only.
  */
-export async function sendEmailUpdatedNotifications(tenantId, { userName, role, branchName, oldEmail, newEmail }) {
+export async function sendEmailUpdatedNotifications(
+  tenantId,
+  { userName, role, branchName, oldEmail, newEmail },
+  { notifyAdmins = true, retryDelaysMs = RETRY_DELAYS_MS } = {},
+) {
   try {
     const roleLabel = ROLE_LABELS[role]
     if (!roleLabel || !isRealEmail(newEmail) || norm(oldEmail) === norm(newEmail) || !norm(oldEmail)) return
-    const [company, admins] = await Promise.all([companyName(tenantId), listTenantAdminEmails(tenantId)])
+    const [company, admins] = await Promise.all([companyName(tenantId), notifyAdmins ? listTenantAdminEmails(tenantId) : []])
     const base = { roleLabel, branchName, oldEmail, newEmail, companyName: company }
-    const jobs = [
-      sendEmailUpdatedEmail({ ...base, recipientName: userName, loginUrl: loginAppUrl() }),
-      ...admins.map((toEmail) => sendAdminEmailUpdatedEmail({ ...base, managerName: userName, toEmail })),
-    ]
-    const results = await Promise.allSettled(jobs)
-    results.forEach((r) => {
-      if (r.status === 'rejected') console.error('[mail] email-updated notice failed:', r.reason?.message)
-    })
+    const sends = [
+      () => sendEmailUpdatedEmail({ ...base, recipientName: userName, loginUrl: loginAppUrl() }),
+      isRealEmail(oldEmail) ? () => sendEmailUpdatedEmail({ ...base, recipientName: userName, audience: 'old' }) : null,
+      ...admins.map((toEmail) => () => sendAdminEmailUpdatedEmail({ ...base, managerName: userName, toEmail })),
+    ].filter(Boolean)
+    return { delivered: Promise.all(sends.map((send) => sendWithRetry(send, retryDelaysMs))) }
   } catch (err) {
     console.error('[mail] email-updated notifications failed:', err?.message)
   }

@@ -46,22 +46,40 @@ const args = { userName: 'Ali', role: 'inventory_manager', branchName: 'Wah', ol
 
 test('real change: 1 to new address + 1 per valid admin; one failure does not throw', async () => {
   sent.length = 0
-  await sendEmailUpdatedNotifications('t1', args)
-  assert.deepEqual(sent.map((s) => s.slice(0, 2)), [['user', 'new@x.com'], ['admin', 'admin1@x.com'], ['admin', 'admin2@x.com']])
+  await (await sendEmailUpdatedNotifications('t1', args, { retryDelaysMs: [1, 1] }))?.delivered
+  assert.deepEqual(sent.map((s) => s.slice(0, 2)), [['user', 'new@x.com'], ['user', 'new@x.com'], ['admin', 'admin1@x.com'], ['admin', 'admin2@x.com'], ['admin', 'admin2@x.com'], ['admin', 'admin2@x.com']]) // admin2 fails -> 3 attempts, no throw
   assert.equal(sent[0][2].oldEmail, 'old@x.com')
 })
 
 test('no mail: same email, case-only, invalid new, unsupported role', async () => {
   for (const o of [{ newEmail: 'old@x.com' }, { newEmail: ' OLD@X.com ' }, { newEmail: 'bad' }, { role: 'cashier' }, { role: 'b2b_admin' }]) {
     sent.length = 0
-    await sendEmailUpdatedNotifications('t1', { ...args, ...o })
+    await (await sendEmailUpdatedNotifications('t1', { ...args, ...o }))?.delivered
     assert.equal(sent.length, 0, JSON.stringify(o))
   }
 })
 
 test('branch_manager role supported', async () => {
   sent.length = 0
-  await sendEmailUpdatedNotifications('t1', { ...args, role: 'branch_manager' })
-  assert.equal(sent.length, 3)
+  await (await sendEmailUpdatedNotifications('t1', { ...args, role: 'branch_manager' }, { retryDelaysMs: [1, 1] }))?.delivered
+  assert.equal(sent.length, 6)
   assert.equal(sent[0][2].roleLabel, 'Branch Manager')
+})
+
+test('old-address notice: sent to old email, no login link; admins can be skipped', async () => {
+  sent.length = 0
+  await (await (await sendEmailUpdatedNotifications('t1', { ...args, role: 'branch_manager' }, { notifyAdmins: false }))?.delivered)?.delivered
+  assert.deepEqual(sent.map((s) => s[0]), ['user', 'user'])
+  assert.deepEqual(sent.map((s) => s[2].audience), [undefined, 'old'])
+  const m = buildEmailUpdatedEmail({ ...base, audience: 'old', loginUrl: 'http://app/login' })
+  assert.match(m.subject, /was changed/)
+  assert.ok(!m.html.includes('http://app/login') && !m.text.includes('http://app/login'))
+  assert.doesNotMatch(m.html + m.text, /password:/i)
+})
+
+test('returns before delivery finishes; delivery then settles', async () => {
+  sent.length = 0
+  const r = await sendEmailUpdatedNotifications('t1', args, { notifyAdmins: false, retryDelaysMs: [1, 1] })
+  assert.ok(r.delivered instanceof Promise)
+  assert.equal((await r.delivered).length, 2)
 })

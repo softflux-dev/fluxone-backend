@@ -399,6 +399,13 @@ export async function updateBranch(tenantId, id, payload) {
 
       if (payload.manager && existing.manager?.id) {
         const m = payload.manager
+        // login IDs are one identity space across tenants (same rule as create)
+        if (m.email && m.email.trim().toLowerCase() !== String(existing.manager.email || '').toLowerCase()) {
+          await assertIdentityAvailable((sql, params) => client.query(sql, params), {
+            loginId: m.email,
+            excludeUserId: existing.manager.id,
+          })
+        }
         await tenantClientQuery(
           client,
           tenantId,
