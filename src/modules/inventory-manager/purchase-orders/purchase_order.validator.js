@@ -75,6 +75,7 @@ export const rejectOrderSchema = z.object({
   params: idParams,
 })
 
+
 // TL §6.1 — multi-round receival lines
 export const recordReceivalSchema = z.object({
   body: z.object({
@@ -87,6 +88,19 @@ export const recordReceivalSchema = z.object({
         }),
       )
       .min(1),
+    // Lines left at 0 — a reason is mandatory
+    notReceived: z
+      .array(
+        z.object({
+          purchaseOrderItemId: z.string().uuid(),
+          reason: z
+            .string()
+            .trim()
+            .min(1, 'Reason is required when received quantity is 0')
+            .max(500, 'Reason must be 500 characters or less'),
+        }),
+      )
+      .optional(),
   }),
   query: empty,
   params: idParams,
