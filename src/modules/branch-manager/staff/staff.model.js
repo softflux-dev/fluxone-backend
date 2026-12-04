@@ -556,6 +556,14 @@ export async function updateStaff(tenantId, id, payload, { branchId } = {}) {
     return await withTransaction(async (client) => {
       const existing = await getStaffByIdInTx(client, tenantId, id, { branchId })
       if (!existing) throw httpError(404, 'Staff not found')
+      // Lock the user row; the email read here is the true previous value even under concurrent edits
+      const { rows: lockRows } = await tenantClientQuery(
+        client,
+        tenantId,
+        `SELECT email FROM users WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
+        [existing.userId],
+      )
+      const previousEmail = lockRows[0]?.email ?? existing.email
 
       const nextRole = payload.role || existing.role
       const nextBranchId =
@@ -631,7 +639,7 @@ export async function updateStaff(tenantId, id, payload, { branchId } = {}) {
           `,
           [nextStatus, nextBranchId, id],
         )
-        return getStaffByIdInTx(client, tenantId, id, { branchId })
+        return { ...(await getStaffByIdInTx(client, tenantId, id, { branchId })), previousEmail }
       }
 
       await assertStaffDaysWithinBranch(tenantId, nextBranchId, nextWorkingDays, {
@@ -779,7 +787,7 @@ export async function updateStaff(tenantId, id, payload, { branchId } = {}) {
         })
       }
 
-      return getStaffByIdInTx(client, tenantId, id, { branchId })
+      return { ...(await getStaffByIdInTx(client, tenantId, id, { branchId })), previousEmail }
     })
   } catch (err) {
     mapPgUniqueViolation(err, 'A user with this Login ID/Email already exists')
