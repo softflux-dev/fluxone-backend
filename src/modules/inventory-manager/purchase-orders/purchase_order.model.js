@@ -108,7 +108,12 @@ async function insertOrderEvent(client, tenantId, { purchaseOrderId, eventType, 
         orderStatus === PURCHASE_ORDER_STATUS.RECEIVED
           ? `Recorded final receival on ${orderRef}: ${payload.lineCount ?? '—'} line(s), ${payload.totalUnits ?? '—'} units stocked in. All quantities received — Status → Received.`
           : `Recorded receival round on ${orderRef}: ${payload.lineCount ?? '—'} line(s), ${payload.totalUnits ?? '—'} units stocked in. Status → Partially Received.`
-      break
+        if (Array.isArray(payload.notReceived) && payload.notReceived.length) {
+        actionText += ` Not received: ${payload.notReceived
+          .map((i) => `${i.name || 'item'} (${i.reason})`)
+          .join('; ')}.`
+      }
+          break
     case PURCHASE_ORDER_EVENT_TYPES.COMPLETED:
       action = 'order_complete'
       orderStatus = PURCHASE_ORDER_STATUS.RECEIVED
@@ -717,7 +722,7 @@ export async function recordPurchaseOrderReceival(
   if (!incoming.length) throw httpError(422, 'Select at least one line to receive')
 
   const notes = payload?.notes || null
-
+  const notReceivedIn = Array.isArray(payload?.notReceived) ? payload.notReceived : []
   const result = await withTransaction(async (client) => {
     const { rows: orders } = await tenantClientQuery(
       client,
@@ -808,7 +813,40 @@ export async function recordPurchaseOrderReceival(
         remainingAfter: remaining - qty,
       })
     }
+    // Lines the user set to 0 — a reason is mandatory
+    const skipped = []
+    const seenSkipped = new Set()
+    for (const row of notReceivedIn) {
+      const lineId = row.purchaseOrderItemId || row.id
+      const reason = String(row.reason ?? '').trim()
+      if (!lineId) throw httpError(422, 'Each not-received line requires purchaseOrderItemId')
+      if (!reason) throw httpError(422, 'Reason is required when received quantity is 0')
+      if (reason.length > 500) throw httpError(422, 'Reason must be 500 characters or less')
+      if (seen.has(lineId) || seenSkipped.has(lineId)) {
+        throw httpError(422, 'A line cannot be both received and not received')
+      }
+      if (!byId.has(lineId)) throw httpError(404, `Order line not found: ${lineId}`)
+      seenSkipped.add(lineId)
+      skipped.push({ purchaseOrderItemId: lineId, reason })
+    }
 
+    // Add product names so the timeline / admin log is readable
+    if (skipped.length) {
+      const { rows: nameRows } = await tenantClientQuery(
+        client,
+        tenantId,
+        `
+          SELECT poi.id, p.name
+          FROM purchase_order_items poi
+          JOIN products p ON p.id = poi.product_id AND p.tenant_id = poi.tenant_id
+          WHERE poi.tenant_id = $1 AND poi.id = ANY($2::uuid[])
+        `,
+        [skipped.map((s) => s.purchaseOrderItemId)],
+      )
+      const nameById = new Map(nameRows.map((r) => [r.id, r.name]))
+      for (const s of skipped) s.name = nameById.get(s.purchaseOrderItemId) || null
+    }
+        
     const { rows: receivalRows } = await tenantClientQuery(
       client,
       tenantId,
@@ -924,6 +962,7 @@ export async function recordPurchaseOrderReceival(
         lineCount: normalized.length,
         totalUnits,
         notes,
+        notReceived: skipped,
         orderStatus: nextStatus,
         autoCompleted: !hasRemaining,
       },
