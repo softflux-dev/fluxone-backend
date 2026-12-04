@@ -176,6 +176,8 @@ export async function patchBranch(req, res) {
   }
 
   if (!row) return fail(res, 'Branch not found', 404)
+  const previousManagerEmail = row.previousManagerEmail // read under row lock (race-safe); never returned to client
+  delete row.previousManagerEmail
   await writeAdminActivity(req.tenantId, {
     branchId: row.id,
     actorUserId: req.user?.id,
@@ -208,7 +210,7 @@ export async function patchBranch(req, res) {
   // Admin is the actor here: BM gets new+old notices, no admin notice, no password change.
   await sendEmailUpdatedNotifications(
     req.tenantId,
-    { userName: row.manager?.name, role: ROLES.BRANCH_MANAGER, branchName: row.name, oldEmail: oldManagerEmail, newEmail: row.manager?.email },
+    { userName: row.manager?.name, role: ROLES.BRANCH_MANAGER, branchName: row.name, oldEmail: previousManagerEmail, newEmail: row.manager?.email },
     { notifyAdmins: false },
   )
 

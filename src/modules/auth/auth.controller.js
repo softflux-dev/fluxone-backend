@@ -236,7 +236,7 @@ export async function updateMe(req, res) {
 
   // Capture the current email before any self-profile update so we can detect a change.
   const existingUser = await findAuthUserById(req.user.id, req.tenantId)
-  const oldEmail = existingUser?.email || null
+  let oldEmail = existingUser?.email || null
 
   try {
     if (newPassword) {
@@ -266,6 +266,7 @@ export async function updateMe(req, res) {
         imageUrl,
       })
       if (!updated) return fail(res, 'User not found', 404)
+      oldEmail = updated.previousEmail || oldEmail // value read under the row lock
     }
 
     if (newPassword) {

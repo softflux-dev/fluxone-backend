@@ -254,6 +254,8 @@ export async function patchStaff(req, res) {
       branchId: bmBranchFilter(req),
     })
     if (!row) return fail(res, 'Staff not found', 404)
+    const previousEmail = row.previousEmail // read under row lock (race-safe); never returned to client
+    delete row.previousEmail
     const branchId = row.branchId || before?.branchId
     if (body.role && before && before.role !== body.role) {
       await writeAdminActivity(req.tenantId, {
@@ -323,12 +325,15 @@ export async function patchStaff(req, res) {
       } catch (notifyErr) {
         console.error('Inventory Manager email-change notification failed:', notifyErr.message)
       }
-      // Email notices are about the edited IM (row), never the acting BM
+    }
+
+    // Email notices are about the edited IM (row), never the acting BM; the service no-ops unless the email truly changed
+    if (effectiveRole === ROLES.INVENTORY_MANAGER) {
       await sendEmailUpdatedNotifications(req.tenantId, {
         userName: row.fullName || before?.fullName,
         role: ROLES.INVENTORY_MANAGER,
         branchName: await getBranchName(req.tenantId, row.branchId || before?.branchId),
-        oldEmail: before?.email,
+        oldEmail: previousEmail,
         newEmail: row.email,
       })
     }
