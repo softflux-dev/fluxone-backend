@@ -330,6 +330,8 @@ export async function getProductDetail(tenantId, id, { branchId = null } = {}) {
           c.quantity,
           c.reorder_point AS "reorderPoint",
           c.status,
+          c.category_id AS "categoryId",
+          c.subcategory_id AS "subcategoryId",
           c.variant_label AS "variantLabel",
           c.daily_price_change AS "dailyPriceChange",
           c.purchase_price AS "purchasePrice",
@@ -390,6 +392,8 @@ export async function getProductDetail(tenantId, id, { branchId = null } = {}) {
 
     variants = childRows.map((child) => ({
       ...child,
+      categoryId: child.categoryId ?? product.categoryId ?? null,
+      subcategoryId: child.subcategoryId ?? product.subcategoryId ?? null,
       imageUrl: normalizeImageUrl(child.imageUrl),
       parts: optionsByProduct.get(child.id) || [],
     }))
