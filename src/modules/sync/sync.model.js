@@ -4,6 +4,13 @@
 // Read next: sync.errors.js (codes), sync.mapper.js (POS response shape), docs/SYNC_FLOW.md.
 
 import { tenantClientQuery, tenantQuery, withTransaction } from '../../config/db.js'
+import { syncOpenLayersToPrice } from '../inventory-manager/control/layerPrice.js'
+import {
+  notifyImAndBmOfPosPriceChange,
+  notifyPosPriceSuperseded,
+} from '../notifications/notifications.service.js'
+import { recordPosPriceChange } from '../inventory-manager/pricing-approvals/pricing.model.js'
+import { broadcastSyncRequired } from './syncHub.js'
 import { INVOICE_TYPES, MOVEMENT_TYPES, ROLES, SALE_STATUS } from '../../config/constants.js'
 import { insertLedgerEventInTx } from '../inventory-manager/control/control.model.js'
 import {
@@ -705,7 +712,9 @@ export async function ingestProductPriceUpdate(client, tenantId, syncEvent) {
         selling_price AS "sellingPrice",
         discount_percent AS "discountPercent",
         branch_id AS "branchId",
-        updated_at AS "updatedAt"
+        name,
+        variant_label AS "variantLabel",
+        COALESCE(price_updated_at, '-infinity'::timestamptz) AS "priceUpdatedAt"
       FROM products
       WHERE tenant_id = $1
         AND id = $2
@@ -724,11 +733,31 @@ export async function ingestProductPriceUpdate(client, tenantId, syncEvent) {
     })
   }
 
-  // Optional stale guard: cloud newer than POS timestamp → skip overwrite
-  if (payload.updatedAt && product.updatedAt) {
+  // Last write wins: skip only when the cloud SELLING PRICE itself changed after the POS edit
+  // (stock / discount / status edits must not make a POS price look stale).
+  if (payload.updatedAt) {
     const posTs = Date.parse(payload.updatedAt)
-    const cloudTs = new Date(product.updatedAt).getTime()
+    const cloudTs = new Date(product.priceUpdatedAt).getTime()
     if (Number.isFinite(posTs) && Number.isFinite(cloudTs) && cloudTs > posTs) {
+      await recordPosPriceChange(client, tenantId, {
+        branchId,
+        productId: product.id,
+        oldPrice: Number(product.sellingPrice),
+        newPrice: payload.sellingPrice,
+        deviceId: payload.deviceId || syncEvent.deviceId || null,
+        clientEventId: syncEvent.clientEventId,
+        changedAt: payload.updatedAt,
+        status: 'superseded',
+      })
+      ;(client.afterCommit ||= []).push(() =>
+        notifyPosPriceSuperseded(tenantId, {
+          branchId,
+          productId: product.id,
+          productName: [product.name, product.variantLabel].filter(Boolean).join(' - '),
+          posPrice: payload.sellingPrice,
+          newPrice: Number(product.sellingPrice),
+        }),
+      )
       return {
         clientEventId: syncEvent.clientEventId,
         skipped: true,
@@ -778,6 +807,45 @@ export async function ingestProductPriceUpdate(client, tenantId, syncEvent) {
       fieldPaths: ['productId'],
       details: { productId: payload.productId, branchId },
     })
+  }
+  await syncOpenLayersToPrice(client, tenantId, updated.productId, updated.sellingPrice)
+
+  // Tell IM + BM about the POS price change (after commit; awareness only, no approval yet)
+  if (Number(product.sellingPrice) !== Number(updated.sellingPrice)) {
+    let changedBy = null
+    if (payload.updatedByUserId) {
+      const { rows: u } = await tenantClientQuery(
+        client,
+        tenantId,
+        `SELECT full_name AS name FROM users WHERE tenant_id = $1 AND id = $2 LIMIT 1`,
+        [payload.updatedByUserId],
+      )
+      changedBy = u[0]?.name || null
+    }
+    await recordPosPriceChange(client, tenantId, {
+      branchId,
+      productId: updated.productId,
+      oldPrice: Number(product.sellingPrice),
+      newPrice: Number(updated.sellingPrice),
+      changedByUserId: payload.updatedByUserId || null,
+      changedByName: changedBy,
+      deviceId: payload.deviceId || syncEvent.deviceId || null,
+      clientEventId: syncEvent.clientEventId,
+      changedAt: payload.updatedAt || updated.updatedAt,
+    })
+    ;(client.afterCommit ||= []).push(() => broadcastSyncRequired(tenantId, branchId, 'price'))
+    ;(client.afterCommit ||= []).push(() =>
+      notifyImAndBmOfPosPriceChange(tenantId, {
+        branchId,
+        productId: updated.productId,
+        productName: [product.name, product.variantLabel].filter(Boolean).join(' - '),
+        oldPrice: Number(product.sellingPrice),
+        newPrice: Number(updated.sellingPrice),
+        deviceId: payload.deviceId || syncEvent.deviceId || null,
+        changedBy,
+        changedAt: payload.updatedAt || updated.updatedAt,
+      }),
+    )
   }
 
   return {
@@ -1439,6 +1507,7 @@ async function fetchTenantBranchMeta(tenantId, branchId) {
         t.slug AS "tenantSlug",
         t.contact_numbers AS "contactNumbers",
         t.business_address AS "businessAddress",
+        t.logo_url AS "logoUrl",
         COALESCE(t.default_currency, 'PKR') AS "defaultCurrency",
         b.id AS "branchId",
         b.name AS "branchName",
@@ -1502,6 +1571,7 @@ function buildCompanyPayload(meta, slipPolicies = []) {
     contactPhone: meta.contactNumbers || null,
     phone: meta.contactNumbers || null,
     address: meta.businessAddress || null,
+    logoUrl: normalizeImageUrl(meta.logoUrl),
     currency: meta.defaultCurrency || 'PKR',
     warningMessage,
     returnInstructions,

@@ -9,6 +9,9 @@ import {
   insertLedgerEventInTx,
 } from '../control/control.model.js'
 import { notifyBranchManagersOfCustomVariants } from '../../notifications/notifications.service.js'
+import { supersedePendingPriceChanges } from '../pricing-approvals/pricing.model.js'
+import { broadcastSyncRequired } from '../../sync/syncHub.js'
+import { syncOpenLayersToPrice } from '../control/layerPrice.js'
 import {
   applyBundleAssembleDelta,
   loadBundleRecipe,
@@ -518,8 +521,8 @@ async function validateBundleItemsStock(
        AND bi.product_id = p.id
       WHERE p.tenant_id = $1 AND p.id = ANY($3::uuid[])
     `,
-    [tenantId, branchId, ids],
-  )
+    [branchId, ids],
+    )
   const stockById = new Map(rows.map((row) => [String(row.productId), row]))
   for (const item of bundleItems) {
     const stock = stockById.get(String(item.itemId))
@@ -659,8 +662,8 @@ async function resolveTenantTaxProfitDefaults(client, tenantId) {
 // only Admin default rate (Apply Default Tax) or explicit exempt (taxIds: []).
 function assertImTaxPercentAllowed(taxPercent, defaultTax) {
   if (taxPercent === undefined || taxPercent === null) return
-  const rate = Math.round(Number(taxPercent))
-  const def = Math.round(Number(defaultTax) || 0)
+  const rate = Math.round(Number(taxPercent) * 100) / 100
+  const def = Math.round((Number(defaultTax) || 0) * 100) / 100
   if (!Number.isFinite(rate)) {
     throw httpError(422, 'Invalid tax percentage')
   }
@@ -2200,6 +2203,16 @@ if (qtyChanging && !becomingInactive) {
       ) {
         const currency = await getTenantCurrencyCode(tenantId)
         if (payload.sellingPrice !== undefined && newSell !== oldSell) {
+          // IM price is newer than any pending POS change (Last Write Wins) + tell POS to sync
+          await syncOpenLayersToPrice(client, tenantId, id, newSell)
+          await supersedePendingPriceChanges(client, tenantId, {
+            productId: id,
+            branchId: existing.branchId || null,
+            newPrice: newSell,
+          })
+          ;(client.afterCommit ||= []).push(() =>
+            broadcastSyncRequired(tenantId, existing.branchId || null, 'price'),
+          )
           await logProductActivity(client, tenantId, {
             branchId: branchIdForLog,
             actorUserId,

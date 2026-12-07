@@ -354,6 +354,12 @@ export async function updateBranch(tenantId, id, payload) {
     return await withTransaction(async (client) => {
       const existing = await getBranchByIdInTx(client, tenantId, id)
       if (!existing) throw httpError(404, 'Branch not found')
+      // Lock the manager row: the email read here is the true previous value even under concurrent edits
+      let previousManagerEmail = existing.manager?.email ?? null
+      if (existing.manager?.id) {
+        const { rows: lock } = await tenantClientQuery(client, tenantId, `SELECT email FROM users WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, [existing.manager.id])
+        previousManagerEmail = lock[0]?.email ?? previousManagerEmail
+      }
 
       if (
         payload.name !== undefined ||
@@ -399,6 +405,13 @@ export async function updateBranch(tenantId, id, payload) {
 
       if (payload.manager && existing.manager?.id) {
         const m = payload.manager
+        // login IDs are one identity space across tenants (same rule as create)
+        if (m.email && m.email.trim().toLowerCase() !== String(existing.manager.email || '').toLowerCase()) {
+          await assertIdentityAvailable((sql, params) => client.query(sql, params), {
+            loginId: m.email,
+            excludeUserId: existing.manager.id,
+          })
+        }
         await tenantClientQuery(
           client,
           tenantId,
@@ -438,7 +451,7 @@ export async function updateBranch(tenantId, id, payload) {
         throw httpError(400, 'Branch has no manager to update')
       }
 
-      return getBranchByIdInTx(client, tenantId, id)
+      return { ...(await getBranchByIdInTx(client, tenantId, id)), previousManagerEmail }
     })
   } catch (err) {
     mapPgUniqueViolation(err, 'A user with this email already exists for this company')

@@ -1,4 +1,5 @@
 import { tenantQuery } from '../../../config/db.js'
+import { broadcastSyncRequired } from '../../sync/syncHub.js'
 
 function httpError(status, message) {
   const error = new Error(message)
@@ -131,6 +132,14 @@ export async function updateOffer(tenantId, id, { name, percent, categoryId }, {
     [name.trim(), parseFloat(percent), categoryId || null, id, branchId],
   )
   if (!rows[0]) return null
+  // Offer % is part of every linked product's price: mark them changed so POS delta sync re-pulls them
+  await tenantQuery(
+    tenantId,
+    `UPDATE products SET updated_at = now()
+     WHERE tenant_id = $1 AND offer_id = $2 AND ($3::uuid IS NULL OR branch_id = $3)`,
+    [id, branchId],
+  )
+  broadcastSyncRequired(tenantId, branchId, 'price')
   return getOfferById(tenantId, id, { branchId })
 }
 

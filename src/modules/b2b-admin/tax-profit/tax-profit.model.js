@@ -2,9 +2,10 @@ import { tenantClientQuery, tenantQuery, withTransaction } from '../../../config
 import {
   actualMarginAmount,
   actualMarginPercent,
-  finalPriceFromSelling,
 } from '../../../utils/pricing.util.js'
+import { priceBreakdown } from '../../../utils/priceMath.js'
 import { findOrCreateTaxByRate } from '../../../utils/tax.util.js'
+import { broadcastSyncRequired } from '../../sync/syncHub.js'
 import { normalizeImageUrl } from '../../../utils/uploadUrl.util.js'
 
 // as per company code policy — Final matches IM/POS: selling − discount + tax
@@ -15,11 +16,13 @@ function mapProductRow(row) {
   const discountPercent = Number(row.discountPercent) || 0
   const profitPct = Number(row.profitPct) || 0
   const taxPct = Number(row.taxPct) || 0
-  const finalPrice = finalPriceFromSelling(sellingPrice, discountPercent, taxPct)
+  const { discounted, taxAmount, final: finalPrice, rounding } = priceBreakdown(
+    sellingPrice,
+    discountPercent,
+    taxPct,
+  )
   const marginAmount = actualMarginAmount(baseCost, sellingPrice)
   const marginPercent = actualMarginPercent(baseCost, sellingPrice)
-  // Final = Selling x (1 - Discount%) x (1 + Tax%): tax is charged on the discounted amount
-  const taxAmount = Math.round(sellingPrice * (1 - discountPercent / 100) * (taxPct / 100) * 100) / 100
   const profitAmount = Math.round((finalPrice - baseCost) * 100) / 100
   const unitsSold = Number(row.unitsSold) || 0
   const totalRevenue = Number(row.totalRevenue) || 0
@@ -48,7 +51,9 @@ function mapProductRow(row) {
     taxPct,
     marginAmount,
     marginPercent,
+    discountedPrice: discounted,
     taxAmount,
+    roundingAdjustment: rounding,
     profitAmount,
     profitPercent: baseCost > 0 ? Math.round((profitAmount / baseCost) * 10000) / 100 : 0,
     unitsSold,
@@ -425,6 +430,15 @@ export async function bulkSetTaxPercent(tenantId, productIds, taxPercent) {
       `,
       [uniqueIds],
     )
+
+    // Tax change = price change for POS: bump updated_at so delta sync re-pulls these products
+    await tenantClientQuery(
+      client,
+      tenantId,
+      `UPDATE products SET updated_at = now() WHERE tenant_id = $1 AND id = ANY($2::uuid[])`,
+      [uniqueIds],
+    )
+    ;(client.afterCommit ||= []).push(() => broadcastSyncRequired(tenantId, null, 'price'))
 
     // 0% = tax-exempt (no product_taxes rows)
     if (rate === 0) {

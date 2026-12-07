@@ -16,13 +16,16 @@ const AUTH_USER_SELECT = `
     r.slug AS role,
     t.slug AS "tenantSlug",
     t.name AS "tenantName",
+    t.logo_url AS "tenantLogoUrl",
     COALESCE(t.default_currency, 'PKR') AS "defaultCurrency",
     b.name AS "branchName",
     b.status AS "branchStatus",
     to_char(b.opening_time, 'HH24:MI') AS "openingTime",
     to_char(b.closing_time, 'HH24:MI') AS "closingTime",
     COALESCE(b.working_days, ARRAY[]::text[]) AS "workingDays",
-    COALESCE(u.image_url, s.image_url) AS "imageUrl"
+    COALESCE(u.image_url, s.image_url) AS "imageUrl",
+    t.logo_url AS "logoUrl",
+    t.contact_numbers AS "contactPhone"
   FROM users u
   JOIN roles r ON r.id = u.role_id
   JOIN tenants t ON t.id = u.tenant_id
@@ -51,6 +54,8 @@ function mapAuthUser(row) {
     closingTime: formatTimeValue(row.closingTime),
     workingDays: Array.isArray(row.workingDays) ? row.workingDays : [],
     imageUrl: normalizeImageUrl(row.imageUrl),
+    logoUrl: row.logoUrl || null,
+    contactPhone: row.contactPhone || null,
   }
 }
 
@@ -130,15 +135,20 @@ export async function updateAuthProfile(userId, tenantId, { fullName, email, ima
     }
   }
 
+  // prev locks the row, so a concurrent identical update sees the new email as "previous" (no duplicate email-change notices)
   const { rows } = await query(
     `
-      UPDATE users
+      WITH prev AS (
+        SELECT id, email FROM users WHERE id = $1 AND tenant_id = $2 FOR UPDATE
+      )
+      UPDATE users u
       SET
-        full_name = COALESCE($3, full_name),
-        email = COALESCE($4, email),
-        image_url = COALESCE($5, image_url)
-      WHERE id = $1 AND tenant_id = $2
-      RETURNING id
+        full_name = COALESCE($3, u.full_name),
+        email = COALESCE($4, u.email),
+        image_url = COALESCE($5, u.image_url)
+      FROM prev
+      WHERE u.id = prev.id
+      RETURNING u.id, prev.email AS "previousEmail"
     `,
     [userId, tenantId, fullName || null, email || null, imageUrl || null],
   )

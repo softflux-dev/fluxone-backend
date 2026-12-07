@@ -22,23 +22,38 @@ export async function listSales(tenantId, filters = {}) {
       s.paid_amount AS "paidAmount",
       s.return_amount AS "returnAmount",
       s.status,
+      u.full_name AS \"cashierName\",
       COALESCE(s.currency, 'PKR') AS currency,
       COALESCE(
         json_agg(
           json_build_object(
             'id', si.id,
-            'name', p.name,
+            'name', COALESCE(parent.name, p.name),
+            'variantLabel', NULLIF(trim(p.variant_label), ''),
             'quantity', si.quantity,
             'unitPrice', si.unit_price,
             'lineTotal', si.line_total,
-            'isExchange', si.is_exchange
+            'discountAmount', si.discount_amount,
+            'taxAmount', si.tax_amount,
+            'isReturned', si.is_returned,
+            'isExchange', si.is_exchange,
+            'priceDispute', (
+              SELECT pc.status FROM pos_price_changes pc
+              WHERE pc.tenant_id = s.tenant_id AND pc.branch_id = s.branch_id
+                AND pc.product_id = si.product_id AND pc.new_price = si.unit_price
+                AND s.sold_at >= pc.changed_at
+                AND (pc.resolved_at IS NULL OR s.sold_at < pc.resolved_at)
+              ORDER BY pc.changed_at DESC LIMIT 1
+            )
           )
         ) FILTER (WHERE si.id IS NOT NULL),
         '[]'
       ) AS "items"
     FROM sales s
+    LEFT JOIN users u ON u.id = s.staff_id AND u.tenant_id = s.tenant_id
     LEFT JOIN sale_items si ON si.sale_id = s.id AND si.tenant_id = s.tenant_id
     LEFT JOIN products p ON p.id = si.product_id AND p.tenant_id = si.tenant_id
+    LEFT JOIN products parent ON parent.id = p.parent_id AND parent.tenant_id = p.tenant_id
     WHERE s.tenant_id = $1
   `
   const params = []
@@ -117,10 +132,14 @@ export async function listSales(tenantId, filters = {}) {
     )`
   }
 
-  query += ` GROUP BY s.id ORDER BY s.sold_at DESC`
+  query += ` GROUP BY s.id, u.full_name ORDER BY s.sold_at DESC`
 
   const { rows } = await tenantQuery(tenantId, query, params)
-  return rows
+  // Sale-level tag: pending | approved | rejected | superseded when any line sold at a disputed POS price
+  return rows.map((r) => ({
+    ...r,
+    priceDispute: (r.items || []).map((i) => i.priceDispute).find(Boolean) || null,
+  }))
 }
 
 export async function refundSale(tenantId, saleId, { branchId = null } = {}) {

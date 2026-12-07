@@ -1,3 +1,4 @@
+import { priceBreakdown } from './priceMath.js'
 /**
  * Shared pricing helpers — keep Admin Tax & Profit, IM catalog, and create flows aligned.
  *
@@ -31,10 +32,7 @@ export function finalPriceFromCost(cost, profitPercent, taxPercent) {
  * selling × (1 − discount%) × (1 + tax%), rounded to whole units.
  */
 export function finalPriceFromSelling(selling, discountPercent, taxPercent) {
-  const s = Number(selling) || 0
-  const d = Number(discountPercent) || 0
-  const t = Number(taxPercent) || 0
-  return Math.round(s * (1 - d / 100) * (1 + t / 100))
+  return priceBreakdown(selling, discountPercent, taxPercent).final
 }
 
 /** Actual margin amount: selling − purchase. */
