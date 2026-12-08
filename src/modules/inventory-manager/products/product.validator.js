@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { withoutArabicScript } from '../../../utils/zodFields.util.js'
 import { PRODUCT_STATUS, PRODUCT_TYPES } from '../../../config/constants.js'
 import {
   catalogFilters,
@@ -135,7 +136,7 @@ const variantSkuSchema = z
 export const createProductSchema = z
   .object({
     body: z.object({
-      name: z.string().min(1),
+      name: withoutArabicScript(z.string().min(1)),
       categoryId: optionalLooseUuid,
       subcategoryId: optionalLooseUuid,
       type: z
@@ -250,7 +251,7 @@ export const importItemsSchema = z.object({
           itemCode: z.string().optional(),
           parentItemCode: z.string().optional(),
           componentItemCode: z.string().optional(),
-          name: z.string().optional(),
+         	name: withoutArabicScript(z.string()).optional(),
           barcode: z.string().optional(),
           type: z
             .enum([PRODUCT_TYPES.SINGLE, PRODUCT_TYPES.BUNDLE, PRODUCT_TYPES.VARIANT])
@@ -346,7 +347,7 @@ const variantSkuUpdateSchema = z
 export const updateProductSchema = z
   .object({
     body: z.object({
-      name: z.string().min(1).optional(),
+     	name: withoutArabicScript(z.string().min(1)).optional(),
       categoryId: optionalLooseUuid,
       subcategoryId: nullableLooseUuid,
       type: z

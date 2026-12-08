@@ -14,3 +14,10 @@ export const looseUuid = looseUuidWithMessage('Invalid id')
 export const percentField = z.coerce.number().int().min(0).max(100)
 
 export const optionalPercentField = percentField.optional()
+
+export function withoutArabicScript(schema) {
+  return schema.refine(
+    (value) => !/\p{Script_Extensions=Arabic}/u.test(value),
+    'Urdu and Arabic characters are not allowed',
+  )
+}
