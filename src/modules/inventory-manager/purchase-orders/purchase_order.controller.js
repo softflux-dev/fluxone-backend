@@ -230,7 +230,7 @@ export async function sendInvoice(req, res) {
       supplierName: invoice.supplier?.companyName,
       representativeName: invoice.supplier?.representativeName,
       invoiceNumber: invoice.invoiceNumber,
-      orderNumber: invoice.orderNumber || order.orderNumber,
+      orderNumber: invoice.orderDisplayId || order.displayId || invoice.orderNumber || order.orderNumber,
       branchName: invoice.branch?.name || order.branchName,
       companyName: 'FluxOne Inventory',
       pdfBuffer,
@@ -251,7 +251,7 @@ export async function sendInvoice(req, res) {
       action: 'invoice_send',
       entityType: 'purchase_order_invoice',
       entityId: invoiceId,
-      actionText: `Sent invoice ${invoice.invoiceNumber} for order ${order.orderNumber || orderId} to ${toEmail}.`,
+      actionText: `Sent invoice ${invoice.invoiceNumber} for order ${order.displayId || order.orderNumber || orderId} to ${toEmail}.`,
       affectedItem: invoice.invoiceNumber,
     })
 
@@ -277,7 +277,7 @@ export async function sendInvoice(req, res) {
           toEmail: bm.email,
           recipientName: bm.fullName,
           invoiceNumber: invoice.invoiceNumber,
-          orderNumber: invoice.orderNumber || order.orderNumber,
+          orderNumber: invoice.orderDisplayId || order.displayId || invoice.orderNumber || order.orderNumber,
           supplierName: invoice.supplier?.companyName,
           sentTo: toEmail,
           stubbed: Boolean(mailResult.stubbed),

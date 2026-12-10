@@ -58,6 +58,7 @@ async function insertOrderEvent(client, tenantId, { purchaseOrderId, eventType, 
     `
       SELECT
         order_number AS "orderNumber",
+        display_id AS "displayId",
         branch_id AS "branchId"
       FROM purchase_orders
       WHERE tenant_id = $1 AND id = $2
@@ -68,7 +69,7 @@ async function insertOrderEvent(client, tenantId, { purchaseOrderId, eventType, 
   const order = orderRows[0]
   if (!order?.branchId) return
 
-  const orderRef = order.orderNumber || purchaseOrderId
+  const orderRef = order.displayId || order.orderNumber || purchaseOrderId
   let action = 'order_edit'
   let actionText = `Updated order ${orderRef}.`
   // Snapshot status after this event — powers Admin Logs Order Status filter (§3.2)

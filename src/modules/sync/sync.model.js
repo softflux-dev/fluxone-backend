@@ -1277,6 +1277,7 @@ async function fetchBootstrapProducts(tenantId, branchId, since = null) {
         p.category_id AS "categoryId",
         p.subcategory_id AS "subcategoryId",
         p.branch_id AS "branchId",
+        p.display_id AS "display_id",
         p.parent_id AS "parentId",
         p.variant_label AS "variantLabel",
         p.offer_id AS "offerId",
