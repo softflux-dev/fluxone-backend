@@ -53,6 +53,7 @@ export async function listStockAlerts(tenantId, { page = 1, limit = 8, branchId 
       SELECT
         sr.id,
         p.name,
+        p.display_id AS "productDisplayId",
         sr.remaining_quantity AS "remainingNumber",
         CASE
           WHEN sr.remaining_quantity <= 0 THEN 'red'
