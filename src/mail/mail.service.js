@@ -4,6 +4,12 @@ import {
   buildEmailUpdatedEmail,
   buildAdminEmailUpdatedNotification,
 } from './templates/emailUpdated.js'
+import {
+  buildSetPasswordEmail,
+  buildSuperAdminOtpEmail,
+  buildAdminEmailChangedEmail,
+  buildAdminDetailsUpdatedEmail,
+} from './templates/superAdmin.email.js'
 import { buildPasswordResetOtpEmail } from './templates/password-reset-otp.email.js'
 import {
   buildPurchaseOrderInvoiceEmail,
@@ -140,5 +146,28 @@ export async function sendEmailUpdatedEmail(payload) {
 
 export async function sendAdminEmailUpdatedEmail(payload) {
   const { subject, text, html } = buildAdminEmailUpdatedNotification(payload)
+  return sendMail({ to: payload.toEmail, subject, text, html })
+}
+
+// Super Admin portal mails (non-blocking like the rest; stubbed when SMTP is not configured).
+export async function sendSetPasswordEmail(payload) {
+  const { subject, text, html } = buildSetPasswordEmail(payload)
+  const result = await sendMail({ to: payload.toEmail, subject, text, html })
+  // Dev convenience: without SMTP the link is otherwise unreachable.
+  if (result.stubbed && process.env.NODE_ENV !== 'production') console.info('[mail] Stub set-password link', payload.link)
+  return result
+}
+export async function sendSuperAdminOtpEmail(payload) {
+  const { subject, text, html } = buildSuperAdminOtpEmail(payload)
+  return sendMail({ to: payload.toEmail, subject, text, html })
+}
+export async function sendAdminEmailChangedEmails({ oldEmail, newEmail, ...rest }) {
+  return Promise.all(['old', 'new'].map((audience) => {
+    const { subject, text, html } = buildAdminEmailChangedEmail({ ...rest, oldEmail, newEmail, audience })
+    return sendMail({ to: audience === 'old' ? oldEmail : newEmail, subject, text, html })
+  }))
+}
+export async function sendAdminDetailsUpdatedEmail(payload) {
+  const { subject, text, html } = buildAdminDetailsUpdatedEmail(payload)
   return sendMail({ to: payload.toEmail, subject, text, html })
 }
