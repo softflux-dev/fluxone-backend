@@ -29,6 +29,7 @@ function mapProductRow(row) {
 
   return {
     id: row.id,
+    display_id: row.display_id,
     itemCode: row.itemCode || '',
     name: row.name || '',
     image: normalizeImageUrl(row.imageUrl) || row.imageUrl || '',
@@ -100,6 +101,7 @@ export async function listTaxProfitProducts(tenantId, filters = {}) {
       SELECT
         p.id,
         p.item_code AS "itemCode",
+        p.display_id AS "display_id",
         p.name,
         -- Variant children often have empty image_url; fall back to parent (shared product image)
         COALESCE(
@@ -158,6 +160,8 @@ export async function listTaxProfitProducts(tenantId, filters = {}) {
           $2::text IS NULL
           OR p.name ILIKE '%' || $2 || '%'
           OR p.item_code ILIKE '%' || $2 || '%'
+          OR p.display_id ILIKE '%' || $2 || '%'
+          OR p.legacy_id ILIKE '%' || $2 || '%'
           OR p.barcode ILIKE '%' || $2 || '%'
           OR COALESCE(p.variant_label, '') ILIKE '%' || $2 || '%'
           OR p.id::text ILIKE '%' || $2 || '%'

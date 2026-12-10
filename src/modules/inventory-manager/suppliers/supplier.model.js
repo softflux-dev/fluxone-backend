@@ -4,6 +4,7 @@ import { normalizeImageUrl } from '../../../utils/uploadUrl.util.js'
 
 const supplierSelect = `
   id,
+  display_id,
   company_name AS "companyName",
   image_url AS "imageUrl",
   company_phone AS "companyPhone",
@@ -134,9 +135,11 @@ export async function listSuppliers(tenantId, { q, page = 1, limit = 8, active =
   const offset = (safePage - 1) * safeLimit
   const activeClause = activeSqlClause(active)
 
-  // SUP-XXXXXXXX is UI-only — match via compact UUID hex (same pattern as staff/branches)
   const qNorm = normalizeSearchQuery(q) || null
-  const qHex = qNorm ? displayRefSearchHex(qNorm, 'SUP') : null
+  const qDisplayId = /^[A-Z]{3}-SUP-[0-9]{5}$/i.test(qNorm || '')
+    ? qNorm.toUpperCase()
+    : null
+  const qHex = qNorm && !qDisplayId ? displayRefSearchHex(qNorm, 'SUP') : null
 
   const { rows } = await tenantQuery(
     tenantId,
@@ -149,17 +152,23 @@ export async function listSuppliers(tenantId, { q, page = 1, limit = 8, active =
         ${branchClause(2)}
         AND (
           $3::text IS NULL
-          OR company_name ILIKE '%' || $3 || '%'
-          OR id::text ILIKE '%' || $3 || '%'
-          OR (
-            $4::text IS NOT NULL
-            AND REPLACE(LOWER(id::text), '-', '') ILIKE '%' || $4 || '%'
-          )
+          OR CASE
+            WHEN $7::text IS NOT NULL THEN display_id = $7
+            WHEN $3 ~* '^SUP-[0-9A-F]{8}$' THEN
+              coalesce(legacy_id, 'SUP-' || upper(left(replace(id::text, '-', ''), 8))) = upper($3)
+            ELSE company_name ILIKE '%' || $3 || '%'
+              OR legacy_id = upper($3)
+              OR id::text ILIKE '%' || $3 || '%'
+              OR (
+                $4::text IS NOT NULL
+                AND REPLACE(LOWER(id::text), '-', '') ILIKE '%' || $4 || '%'
+              )
+          END
         )
       ORDER BY company_name
       LIMIT $5 OFFSET $6
     `,
-    [branchId, qNorm, qHex, safeLimit, offset],
+    [branchId, qNorm, qHex, safeLimit, offset, qDisplayId],
   )
 
   const total = rows[0]?._total || 0
@@ -207,6 +216,9 @@ export async function createSupplier(tenantId, payload) {
     )
     return mapSupplierRow(rows[0])
   } catch (err) {
+    if (err?.code === 'PUID1') {
+      throw httpError(409, 'Supplier ID limit reached for this company.')
+    }
     mapPgUniqueViolation(err)
   }
 }

@@ -73,6 +73,7 @@ const FULL_WEEK_DAYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun']
 
 const branchSelect = `
   b.id,
+  b.display_id,
   b.name,
   b.location,
   b.image_url AS "imageUrl",
@@ -102,6 +103,7 @@ function mapBranchRow(row) {
   if (!row) return null
   return {
     id: row.id,
+    display_id: row.display_id,
     name: row.name,
     location: row.location || '',
     image: normalizeImageUrl(row.imageUrl) || row.imageUrl || '',
@@ -169,6 +171,8 @@ export async function listBranches(tenantId, filters = {}) {
           $3::text IS NULL
           OR b.name ILIKE '%' || $3 || '%'
           OR b.id::text ILIKE '%' || $3 || '%'
+          OR b.display_id ILIKE '%' || $3 || '%'
+          OR b.legacy_id ILIKE '%' || $3 || '%'
           OR (
             $4::text IS NOT NULL
             AND REPLACE(LOWER(b.id::text), '-', '') ILIKE '%' || $4 || '%'
@@ -194,6 +198,7 @@ export async function listBranches(tenantId, filters = {}) {
     `
       SELECT
         b.id,
+        b.display_id,
         b.name,
         b.location,
         b.image_url AS "imageUrl",
@@ -233,6 +238,8 @@ export async function listBranches(tenantId, filters = {}) {
           $3::text IS NULL
           OR b.name ILIKE '%' || $3 || '%'
           OR b.id::text ILIKE '%' || $3 || '%'
+          OR b.display_id ILIKE '%' || $3 || '%'
+          OR b.legacy_id ILIKE '%' || $3 || '%'
           OR (
             $4::text IS NOT NULL
             AND REPLACE(LOWER(b.id::text), '-', '') ILIKE '%' || $4 || '%'

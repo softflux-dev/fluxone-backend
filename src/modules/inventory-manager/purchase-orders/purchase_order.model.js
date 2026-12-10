@@ -347,6 +347,7 @@ export async function listPurchaseOrders(
       SELECT
         po.id,
         po.order_number AS "orderNumber",
+        po.display_id,
         po.status,
         po.explanation,
         po.created_at AS "createdAt",
@@ -397,6 +398,8 @@ export async function listPurchaseOrders(
         AND (
           $2::text IS NULL
           OR po.order_number ILIKE '%' || $2 || '%'
+          OR po.display_id ILIKE '%' || $2 || '%'
+          OR po.legacy_id ILIKE '%' || $2 || '%'
           OR s.company_name ILIKE '%' || $2 || '%'
           OR creator.full_name ILIKE '%' || $2 || '%'
         )
@@ -430,6 +433,7 @@ export async function getPurchaseOrderById(tenantId, id, { branchId = null } = {
       SELECT
         po.id,
         po.order_number AS "orderNumber",
+        po.display_id,
         po.status,
         po.explanation,
         po.created_at AS "createdAt",
@@ -578,7 +582,7 @@ export async function generatePurchaseOrder(tenantId, payload) {
           status, created_by
         )
         VALUES ($1, $2, $3, $4, $5, $6, $7)
-        RETURNING id, order_number AS "orderNumber", status, created_by AS "createdBy", branch_id AS "branchId"
+        RETURNING id, display_id, order_number AS "orderNumber", status, created_by AS "createdBy", branch_id AS "branchId"
       `,
       [
         payload.branchId,
