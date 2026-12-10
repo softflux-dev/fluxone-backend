@@ -40,19 +40,33 @@ const nullBefore = (await q(`SELECT count(*)::int n FROM suppliers WHERE display
 ok(nullBefore === 3, 'legacy suppliers start with no display ID')
 
 // 2. New migration prefixes every company and numbers old rows oldest-first
-for (const f of files.filter((x) => x >= '062')) await apply(f)
+for (const f of files.filter((x) => x >= '062' && x < '066')) await apply(f)
+// a product issued under the old PRD series (on a company that already has a prefix) must be converted by 066
+const TP = await mk('Prd Legacy Co'); await q(`UPDATE tenants SET company_prefix='PRD' WHERE id=$1`, [TP])
+const pr = (t, code, b) => q(`INSERT INTO products(tenant_id, branch_id, type, item_code, name, scale, barcode) VALUES ($1,$3,'single',$2,'P','pcs',$2) RETURNING id, display_id`, [t, code, b])
+const BP = await br(TP, 'Prd branch')
+const P1 = (await pr(TP, 'LEGACY-1', BP))[0]
+ok(P1.display_id === 'PRD-PRD-00001', 'before 066: product issued under the old PRD series')
+for (const f of files.filter((x) => x >= '066')) await apply(f)
+ok((await q(`SELECT display_id d FROM products WHERE id=$1`, [P1.id]))[0].d === 'PRD-ITM-00001', '066: old PRD product converted to ITM (PRD-ITM-00001)')
+const pc = await q(`SELECT entity_type e, last_value v FROM uid_counters WHERE tenant_id=$1 AND entity_type IN ('PRD','ITM')`, [TP])
+ok(pc.length === 1 && pc[0].e === 'ITM' && pc[0].v === 1, '066: product counter renamed PRD -> ITM, number kept')
+ok((await pr(TP, 'LEGACY-2', BP))[0].display_id === 'PRD-ITM-00002', 'next product continues at ITM 00002 (no reuse)')
+await throws('PRD product ID refused after 066', `UPDATE products SET display_id='PRD-PRD-00009' WHERE id=$1`, [P1.id])
 ok((await q(`SELECT display_id d FROM branches WHERE id=$1`, [B0]))[0].d === 'OLD-BRN-00001', 'after: old 3-digit branch converted to OLD-BRN-00001')
 const pre = Object.fromEntries((await q(`SELECT id, company_prefix p FROM tenants`)).map((r) => [r.id, r.p]))
 ok(pre[T1] === 'FLU', 'Flux One Traders -> FLU')
 ok(pre[T2] === 'FLX', 'Fluxy Mart -> FLX (FLU was taken)')
 ok(pre[T3] === 'ABX', 'Short name "Ab" -> ABX')
-ok(/^[A-Z]{3}$/.test(pre[T4]) && new Set(Object.values(pre)).size === 5, 'Name with no Latin letters still gets a unique prefix')
+ok(/^[A-Z]{3}$/.test(pre[T4]) && new Set(Object.values(pre)).size === Object.keys(pre).length, 'Name with no Latin letters still gets a unique prefix')
 const sup = await q(`SELECT company_name, display_id FROM suppliers WHERE tenant_id=$1 ORDER BY display_id`, [T1])
 ok(sup.map((s) => s.company_name).join() === 'Third,Second,First', 'old suppliers numbered oldest-first')
 ok(sup[0].display_id === 'FLU-SUP-00001', 'first supplier is FLU-SUP-00001')
 ok((await q(`SELECT display_id FROM branches WHERE id=$1`, [B1]))[0].display_id === 'FLU-BRN-00001', 'old branch numbered FLU-BRN-00001')
 ok((await q(`SELECT count(*)::int n FROM suppliers WHERE display_id IS NULL`))[0].n === 0, 'no supplier left without an ID')
 ok((await q(`SELECT backfill_all_display_ids() n`))[0].n === 0, 'running the backfill again changes nothing')
+const tp = (await pr(T1, 'NEW-1', B1))[0]; const tp2 = (await pr(T1, 'NEW-2', B1))[0]
+ok(tp.display_id === 'FLU-ITM-00001' && tp2.display_id === 'FLU-ITM-00002', 'Item Code / Item ID / SKU share one series: FLU-ITM-00001, 00002')
 
 // 3. New records after the migration
 const T5 = await mk('Egg Express')

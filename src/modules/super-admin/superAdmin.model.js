@@ -58,10 +58,11 @@ export const setAdminEmail = (id, email) => query(`UPDATE super_admins SET email
 
 // ---- Companies -------------------------------------------------------------------------
 
-// Every company gets a running number in creation order: the first company is CMP-00001.
-// shortcut: computed on read, so numbers would shift if a company row were ever hard-deleted (the portal only blocks); store it in a column if deletes are added.
-const TENANTS = `(SELECT tn.*, row_number() OVER (ORDER BY tn.created_at, tn.id) AS seq FROM tenants tn)`
-const REF_SQL = `'CMP-' || lpad(t.seq::text, 5, '0')`
+// The company ID is its 3-letter company code (tenants.company_prefix), made from the company name when the
+// company is created (e.g. "Acme Traders" -> ACM). It is the first part of every record ID the company
+// issues (ACM-BRN-00001, ACM-ITM-00001), so it is fixed once issued and unique per company.
+const TENANTS = 'tenants'
+const REF_SQL = `COALESCE(t.company_prefix, '')`
 
 // Company Admin = the tenant's oldest b2b_admin user (role_id 3).
 const COMPANY_SELECT = `

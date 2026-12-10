@@ -7,7 +7,7 @@ export const NAMES = {
   'me': 'Signed-in Super Admin can load their own profile',
   'create 201': 'Super Admin creates a company',
   'company shape': 'New company has the right status, currency and admin details',
-  'ref': 'First company gets the ID CMP-00001',
+  'ref': 'Company ID is the 3-letter code made from its name (Acme Traders = ACM)',
   'search by ref': 'Companies can be searched by their ID',
   'invite link emailed (stub)': 'A set-password email is sent to the admin',
   'unsupported currency 422': 'A currency the platform does not support is refused',

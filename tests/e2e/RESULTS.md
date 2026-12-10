@@ -1,6 +1,6 @@
 # Automated test results
 
-Run on 2026-12-10T15:24:35.624Z against a throwaway in-memory Postgres (fresh database for every suite). Staging and production are never touched.
+Run on 2026-12-10T15:42:42.222Z against a throwaway in-memory Postgres (fresh database for every suite). Staging and production are never touched.
 
 ## super-admin-core — 58/58 passed
 
@@ -11,7 +11,7 @@ Run on 2026-12-10T15:24:35.624Z against a throwaway in-memory Postgres (fresh da
 | login | Signed-in Super Admin can load their own profile | PASS |
 | create company | Super Admin creates a company | PASS |
 | create company | New company has the right status, currency and admin details | PASS |
-| create company | First company gets the ID CMP-00001 | PASS |
+| create company | Company ID is the 3-letter code made from its name (Acme Traders = ACM) | PASS |
 | create company | Companies can be searched by their ID | PASS |
 | create company | A set-password email is sent to the admin | PASS |
 | duplicates are generic and normalised | Same company name with different capitals/spaces gets one generic duplicate message | PASS |
