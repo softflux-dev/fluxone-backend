@@ -10,7 +10,7 @@ const email = z.string().trim().max(190).pipe(z.email('Enter a valid email addre
 const password = z.string().min(8, 'Password must be at least 8 characters').max(72)
 const phone = z.string().trim().regex(/^\+\d{7,15}$/, 'Enter a valid phone number with country code').or(z.literal(''))
 const currency = z.enum(SUPPORTED_CURRENCIES.map((c) => c.code), { error: 'Choose a supported currency' })
-const idParams = z.object({ id: z.string().uuid() })
+const idParams = z.object({ id: z.guid() })
 
 export const loginSchema = wrap(z.object({ email, password }))
 
@@ -62,7 +62,7 @@ export const changePasswordSchema = wrap(z
 export const setPasswordSchema = wrap(z.object({ token: z.string().min(20).max(100), password }))
 export const setPasswordTokenSchema = wrap(z.object({}), z.object({}), z.object({ token: z.string().min(20).max(100) }))
 
-const reqId = z.object({ id: z.string().uuid() })
+const reqId = z.object({ id: z.guid() })
 const reqField = z.object({ to: z.string().trim().min(1, 'Enter the new value').max(500), reason: z.string().trim().min(5, 'Give a short reason (5+ characters)').max(500) })
 
 export const listRequestsSchema = wrap(
