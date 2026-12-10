@@ -25,6 +25,11 @@ export async function authMiddleware(req, res, next) {
       return error(res, 'Invalid or expired token', 401)
     }
 
+    // Checked before revocation: blocking a company revokes its sessions, and a POS that was offline must still learn why.
+    if (session.tenantStatus === 'blocked') {
+      return error(res, 'This company has been blocked. Contact support.', 403, { code: 'TENANT_BLOCKED' })
+    }
+
     if (session.revokedAt) {
       return error(res, 'Invalid or expired token', 401)
     }

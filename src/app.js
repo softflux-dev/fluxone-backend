@@ -24,6 +24,7 @@ import inventoryRoutes from './modules/inventory-manager/inventory.routes.js'
 import branchRoutes from './modules/branch-manager/branch.routes.js'
 import syncRoutes from './modules/sync/sync.routes.js'
 import adminRoutes from './modules/b2b-admin/admin.routes.js'
+import superAdminRoutes from './modules/super-admin/superAdmin.routes.js'
 import notificationsRoutes from './modules/notifications/notifications.routes.js'
 
 export const app = express()
@@ -35,7 +36,7 @@ const origin = process.env.CLIENT_ORIGIN || 'http://localhost:5173'
 const isProd = process.env.NODE_ENV === 'production'
 
 const allowedOrigins = new Set(
-  [origin, 'http://localhost:5173', 'http://127.0.0.1:5173' , 'https://staging-fluxone.sprintexa.com']
+  [origin, 'http://localhost:5173', 'http://127.0.0.1:5173', 'http://localhost:5174', 'http://127.0.0.1:5174', 'https://staging-fluxone.sprintexa.com']
     .filter(Boolean)
     .flatMap((value) => value.split(',').map((part) => part.trim())),
 )
@@ -85,6 +86,7 @@ app.use('/api/inventory', inventoryLimiter, authMiddleware, inventoryRoutes)
 app.use('/api/branch', branchLimiter, authMiddleware, branchRoutes)
 app.use('/api/sync', syncLimiter, authMiddleware, syncRoutes)
 app.use('/api/admin', adminLimiter, authMiddleware, adminRoutes)
+app.use('/api/super-admin', adminLimiter, superAdminRoutes)
 app.use('/api/notifications', notificationsLimiter, authMiddleware, notificationsRoutes)
 
 app.use(notFoundMiddleware)
