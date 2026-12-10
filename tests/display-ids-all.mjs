@@ -43,6 +43,19 @@ for (const e of ents) {
   ok(o === `BET-${e.entity_type}-00001` && /^[A-Z]{3}-[A-Z]{3}-\d{5}$/.test(o), `${e.entity_type}: second company counts independently (${o}), format ok`)
 }
 
+// Company ID and Company Admin ID use the same CCC-PPP-NNNNN format
+const cid = (await q(`SELECT display_id d FROM tenants WHERE id=$1`, [T.id]))[0].d
+ok(cid === 'ALP-CMP-00001' && /^[A-Z]{3}-CMP-\d{5}$/.test(cid), 'company ID is ALP-CMP-00001')
+const mkAdmin = async (t, email) => (await q(`INSERT INTO users(tenant_id, role_id, full_name, email, password_hash) VALUES ($1,3,'A',$2,'x') RETURNING display_id d`, [t, email]))[0].d
+const a1 = await mkAdmin(T.id, 'a1@x.test'), a2 = await mkAdmin(T.id, 'a2@x.test'), b1 = await mkAdmin(T2.id, 'b1@x.test')
+ok(a1 === 'ALP-ADM-00001' && a2 === 'ALP-ADM-00002' && b1 === 'BET-ADM-00001', 'admin IDs are consecutive per company')
+const staffUser = (await q(`INSERT INTO users(tenant_id, role_id, full_name, email, password_hash) VALUES ($1,4,'S','s@x.test','x') RETURNING display_id d`, [T.id]))[0].d
+ok(staffUser === null, 'only Company Admins get an ADM ID')
+let ch = ''; try { await c.query(`UPDATE users SET display_id='ALP-ADM-09999' WHERE email='a1@x.test'`) } catch { ch = 'blocked' }
+ok(ch === 'blocked', 'an issued admin ID cannot be changed')
+ch = ''; try { await c.query(`UPDATE tenants SET display_id='ALP-CMP-00002' WHERE id=$1`, [T.id]) } catch { ch = 'blocked' }
+ok(ch === 'blocked', 'an issued company ID cannot be changed')
+
 // 99,999 limit: a clear error, not a wrong number
 await q(`UPDATE uid_counters SET last_value = 99999 WHERE tenant_id=$1 AND entity_type='BRN'`, [T.id])
 let code = ''

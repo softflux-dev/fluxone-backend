@@ -28,6 +28,8 @@ const mk = async (name) => (await q(`INSERT INTO tenants(name, slug) VALUES ($1,
 const T1 = await mk('Flux One Traders'), T2 = await mk('Fluxy Mart'), T3 = await mk('Ab'), T4 = await mk('شركة النور')
 const br = async (t, n) => (await q(`INSERT INTO branches(tenant_id, name, created_at) VALUES ($1,$2, now() - ($3 || ' days')::interval) RETURNING id`, [t, n, n.length]))[0].id
 const B1 = await br(T1, 'Main branch')
+// two Company Admins that exist before migration 067 (the newer one is inserted first on purpose)
+await q(`INSERT INTO users(tenant_id, role_id, full_name, email, password_hash, created_at) VALUES ($1,3,'Newer','n@x.test','x', now() - interval '1 day'), ($1,3,'Older','o@x.test','x', now() - interval '5 days')`, [T1])
 // created out of order on purpose: "Third" is oldest, "First" is newest
 for (const [n, d] of [['First', 1], ['Second', 5], ['Third', 9]])
   await q(`INSERT INTO suppliers(tenant_id, company_name, branch_id, created_at) VALUES ($1,$2,$3, now() - ($4 || ' days')::interval)`, [T1, n, B1, d])
@@ -65,6 +67,9 @@ ok(sup[0].display_id === 'FLU-SUP-00001', 'first supplier is FLU-SUP-00001')
 ok((await q(`SELECT display_id FROM branches WHERE id=$1`, [B1]))[0].display_id === 'FLU-BRN-00001', 'old branch numbered FLU-BRN-00001')
 ok((await q(`SELECT count(*)::int n FROM suppliers WHERE display_id IS NULL`))[0].n === 0, 'no supplier left without an ID')
 ok((await q(`SELECT backfill_all_display_ids() n`))[0].n === 0, 'running the backfill again changes nothing')
+ok((await q(`SELECT display_id d FROM tenants WHERE id=$1`, [T1]))[0].d === 'FLU-CMP-00001', '067: existing company gets FLU-CMP-00001')
+const adm = await q(`SELECT full_name n, display_id d FROM users WHERE tenant_id=$1 AND role_id=3 ORDER BY display_id`, [T1])
+ok(adm.map((x) => `${x.n}:${x.d}`).join() === 'Older:FLU-ADM-00001,Newer:FLU-ADM-00002', '067: existing admins numbered oldest-first (FLU-ADM-00001, 00002)')
 const tp = (await pr(T1, 'NEW-1', B1))[0]; const tp2 = (await pr(T1, 'NEW-2', B1))[0]
 ok(tp.display_id === 'FLU-ITM-00001' && tp2.display_id === 'FLU-ITM-00002', 'Item Code / Item ID / SKU share one series: FLU-ITM-00001, 00002')
 

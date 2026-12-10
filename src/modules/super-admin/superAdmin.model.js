@@ -58,18 +58,17 @@ export const setAdminEmail = (id, email) => query(`UPDATE super_admins SET email
 
 // ---- Companies -------------------------------------------------------------------------
 
-// The company ID is its 3-letter company code (tenants.company_prefix), made from the company name when the
-// company is created (e.g. "Acme Traders" -> ACM). It is the first part of every record ID the company
-// issues (ACM-BRN-00001, ACM-ITM-00001), so it is fixed once issued and unique per company.
+// Company ID = <company code>-CMP-00001 (e.g. ACM-CMP-00001) and Company Admin ID = <code>-ADM-00001, the same
+// CCC-PPP-NNNNN format as every other record. The 3-letter code comes from the company name and never changes.
 const TENANTS = 'tenants'
-const REF_SQL = `COALESCE(t.company_prefix, '')`
+const REF_SQL = 't.display_id'
 
 // Company Admin = the tenant's oldest b2b_admin user (role_id 3).
 const COMPANY_SELECT = `
   SELECT t.id, ${REF_SQL} AS ref, t.name, t.industry, t.description,
          t.country, t.state, t.city, t.address, t.default_currency AS currency, t.status,
          t.blocked_reason AS "blockedReason", t.created_at AS "createdAt",
-         a.id AS "adminId", a.full_name AS "adminName", a.email AS "adminEmail", a.phone AS "adminPhone",
+         a.id AS "adminId", a.display_id AS "adminRef", a.full_name AS "adminName", a.email AS "adminEmail", a.phone AS "adminPhone",
          a.designation AS "adminDesignation", a.image_url AS "adminImage", a.password_set AS "passwordSet"
     FROM ${TENANTS} t
     LEFT JOIN LATERAL (
@@ -78,7 +77,7 @@ const COMPANY_SELECT = `
 
 export function mapCompany(r) {
   if (!r) return null
-  const { adminId, adminName, adminEmail, adminPhone, adminDesignation, adminImage, passwordSet, ...company } = r
+  const { adminId, adminRef, adminName, adminEmail, adminPhone, adminDesignation, adminImage, passwordSet, ...company } = r
   return {
     ...company,
     industry: company.industry || '',
@@ -87,7 +86,7 @@ export function mapCompany(r) {
     state: company.state || '',
     city: company.city || '',
     address: company.address || '',
-    admin: { id: adminId, name: adminName, email: adminEmail, phone: adminPhone || '', designation: adminDesignation || '', image: adminImage || null },
+    admin: { id: adminId, ref: adminRef || null, name: adminName, email: adminEmail, phone: adminPhone || '', designation: adminDesignation || '', image: adminImage || null },
     passwordSet: passwordSet !== false,
   }
 }
@@ -101,7 +100,7 @@ export async function listCompanies({ q, status, from, to, limit, offset }) {
   const where = []
   const params = []
   const add = (sql, v) => { params.push(v); where.push(sql.replaceAll('?', `$${params.length}`)) }
-  const like = `(t.name ILIKE ? OR a.full_name ILIKE ? OR a.email ILIKE ? OR t.city ILIKE ? OR ${REF_SQL} ILIKE ?)`
+  const like = `(t.name ILIKE ? OR a.full_name ILIKE ? OR a.email ILIKE ? OR t.city ILIKE ? OR ${REF_SQL} ILIKE ? OR a.display_id ILIKE ?)`
   if (q) add(like, `%${q.replace(/[%_\\]/g, (c) => `\\${c}`)}%`)
   if (from) add('t.created_at::date >= ?', from)
   if (to) add('t.created_at::date <= ?', to)
