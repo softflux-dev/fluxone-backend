@@ -58,14 +58,19 @@ export const setAdminEmail = (id, email) => query(`UPDATE super_admins SET email
 
 // ---- Companies -------------------------------------------------------------------------
 
+// Every company gets a running number in creation order: the first company is CMP-00001.
+// shortcut: computed on read, so numbers would shift if a company row were ever hard-deleted (the portal only blocks); store it in a column if deletes are added.
+const TENANTS = `(SELECT tn.*, row_number() OVER (ORDER BY tn.created_at, tn.id) AS seq FROM tenants tn)`
+const REF_SQL = `'CMP-' || lpad(t.seq::text, 5, '0')`
+
 // Company Admin = the tenant's oldest b2b_admin user (role_id 3).
 const COMPANY_SELECT = `
-  SELECT t.id, 'CMP-' || upper(substr(t.id::text, 1, 6)) AS ref, t.name, t.industry, t.description,
+  SELECT t.id, ${REF_SQL} AS ref, t.name, t.industry, t.description,
          t.country, t.state, t.city, t.address, t.default_currency AS currency, t.status,
          t.blocked_reason AS "blockedReason", t.created_at AS "createdAt",
          a.id AS "adminId", a.full_name AS "adminName", a.email AS "adminEmail", a.phone AS "adminPhone",
          a.designation AS "adminDesignation", a.image_url AS "adminImage", a.password_set AS "passwordSet"
-    FROM tenants t
+    FROM ${TENANTS} t
     LEFT JOIN LATERAL (
       SELECT u.* FROM users u WHERE u.tenant_id = t.id AND u.role_id = 3 ORDER BY u.created_at LIMIT 1
     ) a ON true`
@@ -95,7 +100,7 @@ export async function listCompanies({ q, status, from, to, limit, offset }) {
   const where = []
   const params = []
   const add = (sql, v) => { params.push(v); where.push(sql.replaceAll('?', `$${params.length}`)) }
-  const like = "(t.name ILIKE ? OR a.full_name ILIKE ? OR a.email ILIKE ? OR t.city ILIKE ? OR 'CMP-' || upper(substr(t.id::text,1,6)) ILIKE ?)"
+  const like = `(t.name ILIKE ? OR a.full_name ILIKE ? OR a.email ILIKE ? OR t.city ILIKE ? OR ${REF_SQL} ILIKE ?)`
   if (q) add(like, `%${q.replace(/[%_\\]/g, (c) => `\\${c}`)}%`)
   if (from) add('t.created_at::date >= ?', from)
   if (to) add('t.created_at::date <= ?', to)
@@ -104,7 +109,7 @@ export async function listCompanies({ q, status, from, to, limit, offset }) {
 
   const [list, counts] = await Promise.all([
     query(`${COMPANY_SELECT} ${statusSql} ORDER BY t.created_at DESC LIMIT ${Number(limit)} OFFSET ${Number(offset)}`, status ? [...params, status] : params),
-    query(`SELECT t.status, count(*)::int AS n FROM tenants t LEFT JOIN LATERAL (SELECT u.* FROM users u WHERE u.tenant_id = t.id AND u.role_id = 3 ORDER BY u.created_at LIMIT 1) a ON true ${base} GROUP BY t.status`, params),
+    query(`SELECT t.status, count(*)::int AS n FROM ${TENANTS} t LEFT JOIN LATERAL (SELECT u.* FROM users u WHERE u.tenant_id = t.id AND u.role_id = 3 ORDER BY u.created_at LIMIT 1) a ON true ${base} GROUP BY t.status`, params),
   ])
   const by = Object.fromEntries(counts.rows.map((c) => [c.status, c.n]))
   const stats = { active: by.active || 0, blocked: by.blocked || 0 }
