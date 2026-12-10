@@ -26,19 +26,18 @@ export async function runMigrations() {
   const { rows: applied } = await query(`SELECT filename FROM schema_migrations`)
   const done = new Set(applied.map((row) => row.filename))
 
-  // Bootstrap: if migrations already applied manually / via old runner, mark
-  // prior files as done when their effects are present (avoid re-running 001–011).
-if (!done.size) {
-  const { rows } = await query(`
-    SELECT to_regclass('public.inventory_ledger') IS NOT NULL AS "hasLedger"
-  `)
-
-  if (rows[0]?.hasLedger) {
-    throw new Error(
-      'Existing database has no migration history. Verify the schema and restore the migration history before continuing.',
-    )
+  // A database that already has tables but no migration history cannot be baselined
+  // automatically: marking every file as applied would also skip migrations that are
+  // genuinely new. Stop and let a person record what was applied.
+  if (!done.size) {
+    const { rows } = await query(`SELECT to_regclass('public.inventory_ledger') IS NOT NULL AS "hasSchema"`)
+    if (rows[0]?.hasSchema) {
+      throw new Error(
+        'This database has tables but an empty schema_migrations table. Insert a row for every migration file ' +
+          'that was already applied (see database/migrations), then restart.',
+      )
+    }
   }
-}
 
   let ran = 0
   for (const file of files) {
