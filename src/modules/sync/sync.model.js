@@ -1067,6 +1067,7 @@ export async function listSalesForPosPull(tenantId, { branchId, page = 1, limit 
       WITH ranked AS (
         SELECT
           s.id,
+          s.display_id,
           s.sale_number AS "saleNumber",
           s.status,
           s.invoice_type AS "invoiceType",
@@ -1173,6 +1174,7 @@ export async function listSalesForPosPull(tenantId, { branchId, page = 1, limit 
     const type = mapPosInvoiceType(row)
     return {
       saleId: row.id,
+      display_id: row.display_id,
       saleNumber: row.saleNumber,
       status: row.status,
       type,

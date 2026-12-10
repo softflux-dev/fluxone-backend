@@ -13,6 +13,7 @@ export async function listSales(tenantId, filters = {}) {
   let query = `
     SELECT 
       s.id,
+      s.display_id,
       s.sale_number AS "saleNumber",
       s.sold_at AS "soldAt",
       s.subtotal,
@@ -69,6 +70,8 @@ export async function listSales(tenantId, filters = {}) {
     const idx = params.length + 1
     query += ` AND (
       s.sale_number ILIKE $${idx}
+      OR s.display_id ILIKE ${idx}
+      OR s.legacy_id ILIKE ${idx}
       OR s.id::text ILIKE $${idx}
       OR ('SAL-' || COALESCE(s.sale_number, '')) ILIKE $${idx}
       OR ('TRK-' || COALESCE(s.sale_number, '')) ILIKE $${idx}

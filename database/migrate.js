@@ -28,38 +28,17 @@ export async function runMigrations() {
 
   // Bootstrap: if migrations already applied manually / via old runner, mark
   // prior files as done when their effects are present (avoid re-running 001–011).
-  if (!done.size) {
-    const { rows: productsCols } = await query(`
-      SELECT 1 AS ok
-      FROM information_schema.columns
-      WHERE table_schema = 'public' AND table_name = 'products' AND column_name = 'branch_id'
-      LIMIT 1
-    `)
-    const { rows: ledgerExists } = await query(`
-      SELECT 1 AS ok
-      FROM information_schema.tables
-      WHERE table_schema = 'public' AND table_name = 'inventory_ledger'
-      LIMIT 1
-    `)
+if (!done.size) {
+  const { rows } = await query(`
+    SELECT to_regclass('public.inventory_ledger') IS NOT NULL AS "hasLedger"
+  `)
 
-    if (ledgerExists[0]) {
-      for (const file of files) {
-        if (file === '012_branch_scoped_inventory.sql') {
-          if (productsCols[0]) {
-            await query(`INSERT INTO schema_migrations (filename) VALUES ($1) ON CONFLICT DO NOTHING`, [
-              file,
-            ])
-            done.add(file)
-          }
-          continue
-        }
-        // 001–011 already reflected in this live DB
-        await query(`INSERT INTO schema_migrations (filename) VALUES ($1) ON CONFLICT DO NOTHING`, [file])
-        done.add(file)
-      }
-      console.log('Bootstrapped schema_migrations for existing database')
-    }
+  if (rows[0]?.hasLedger) {
+    throw new Error(
+      'Existing database has no migration history. Verify the schema and restore the migration history before continuing.',
+    )
   }
+}
 
   let ran = 0
   for (const file of files) {
