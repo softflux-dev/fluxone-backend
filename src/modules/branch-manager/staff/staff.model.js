@@ -81,6 +81,7 @@ const staffSelect = `
   ha.start_time AS "hardwareAllocationStart",
   ha.end_time AS "hardwareAllocationEnd",
   s.branch_id AS "branchId",
+  (SELECT b.name FROM branches b WHERE b.id = s.branch_id AND b.tenant_id = s.tenant_id) AS "branchName",
   s.user_id AS "userId",
   u.full_name AS "fullName",
   u.email,
@@ -201,6 +202,12 @@ export async function listStaff(tenantId, filters = {}) {
   const limit = Math.min(50, Math.max(1, Number(filters.limit) || 8))
   const offset = (page - 1) * limit
   const params = staffListFilterParams(filters)
+  const sortColumns = { name: 'u.full_name', designation: 'COALESCE(d.name, s.designation, r.slug)' }
+  const sortColumn = sortColumns[filters.sortBy]
+  const direction = filters.sortDirection === 'desc' ? 'DESC' : 'ASC'
+  const orderBy = sortColumn
+    ? `LOWER(${sortColumn}) ${direction}, s.id`
+    : 'COALESCE(s.joined_at, s.created_at) DESC, u.full_name'
 
   const { rows: countRows } = await tenantQuery(
     tenantId,
@@ -232,7 +239,7 @@ export async function listStaff(tenantId, filters = {}) {
       ${staffAllocationJoin}
       WHERE s.tenant_id = $1
       ${staffListWhereSql}
-      ORDER BY COALESCE(s.joined_at, s.created_at) DESC, u.full_name
+      ORDER BY ${orderBy}
       LIMIT $9 OFFSET $10
     `,
     [...params, limit, offset],

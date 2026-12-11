@@ -22,6 +22,7 @@ function mapRow(row, currencyCode) {
     actorName: row.actorName,
     actorRole: row.actorRole,
     actorUserId: row.actorUserId,
+    employee: row.employee,
     action: row.action,
     category: row.category,
     source: row.source,
@@ -65,6 +66,9 @@ export async function listAdminActivityLogs(tenantId, filters = {}) {
         al.actor_name AS "actorName",
         al.actor_role AS "actorRole",
         al.actor_user_id AS "actorUserId",
+        historical_employee_display(
+          al.employee_snapshot, employee_display_identity(al.tenant_id, al.actor_user_id)
+        ) AS employee,
         al.action,
         al.category,
         al.source,

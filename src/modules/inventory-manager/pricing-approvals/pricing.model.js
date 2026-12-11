@@ -105,6 +105,7 @@ export async function listApprovals(
                (array_agg(pc.new_price ORDER BY pc.changed_at DESC))[1] AS new_price,
                (array_agg(pc.changed_by_user_id ORDER BY pc.changed_at DESC))[1] AS changed_by_user_id,
                (array_agg(pc.changed_by_name ORDER BY pc.changed_at DESC))[1] AS changed_by,
+               (array_agg(pc.employee_snapshot ORDER BY pc.changed_at DESC))[1] AS employee_snapshot,
                (array_agg(pc.device_id ORDER BY pc.changed_at DESC))[1] AS device_id,
                MIN(pc.changed_at) AS first_changed_at,
                MAX(pc.changed_at) AS changed_at,
@@ -120,6 +121,9 @@ export async function listApprovals(
              p.type AS "productType", p.image_url AS "imageUrl",
              g.old_price AS "oldPrice", g.new_price AS "newPrice",
              COALESCE(g.changed_by, u.full_name) AS "changedBy",
+             historical_employee_display(
+               g.employee_snapshot, employee_display_identity($1, g.changed_by_user_id)
+             ) AS employee,
              r.name AS "changedByRole",
              COALESCE(d.name, st.designation) AS "changedByDesignation",
              g.device_id AS "deviceId",
@@ -143,7 +147,9 @@ export async function listApprovals(
           AND s.sold_at >= g.changed_at
           AND (g.resolved_at IS NULL OR s.sold_at < g.resolved_at)
       ) sales ON true
-      WHERE ($4::text IS NULL OR p.name ILIKE '%' || $4 || '%' OR p.item_code ILIKE '%' || $4 || '%' OR p.barcode ILIKE '%' || $4 || '%' OR COALESCE(g.changed_by, u.full_name, '') ILIKE '%' || $4 || '%')
+      WHERE ($4::text IS NULL OR p.name ILIKE '%' || $4 || '%' OR p.item_code ILIKE '%' || $4 || '%' OR p.barcode ILIKE '%' || $4 || '%' OR COALESCE(g.changed_by, u.full_name, '') ILIKE '%' || $4 || '%'
+        OR COALESCE(g.employee_snapshot, employee_display_identity($1, g.changed_by_user_id))
+          ->> 'employeeId' ILIKE '%' || $4 || '%')
         AND ($5::date IS NULL OR g.changed_at >= $5::date)
         AND ($6::date IS NULL OR g.changed_at < ($6::date + interval '1 day'))
         AND ($7::uuid IS NULL OR p.category_id = $7)

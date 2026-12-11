@@ -47,6 +47,8 @@ const optionalHardwareDeviceId = z.preprocess((value) => {
 }, z.string().nullable().optional())
 
 const staffListFilterQuery = {
+  sortBy: z.enum(['name', 'designation']).optional(),
+  sortDirection: z.enum(['asc', 'desc']).optional(),
   q: optionalString,
   designationId: optionalUuid,
   status: staffStatusEnum.optional(),

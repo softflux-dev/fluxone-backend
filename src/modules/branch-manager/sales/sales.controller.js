@@ -1,5 +1,6 @@
 import { listSales, refundSale } from './sales.model.js'
 import { resolveListBranchId } from '../staff/staff.access.js'
+import { isTenantWideAdmin } from '../../../utils/branchScope.util.js'
 import { success, fail, failFromError } from '../../../utils/response.util.js'
 
 export async function salesList(req, res) {
@@ -15,6 +16,7 @@ export async function salesList(req, res) {
       productId: req.validated.query.productId,
       variantId: req.validated.query.variantId,
       branchId,
+      includeEmployee: isTenantWideAdmin(req.user?.role),
     }
     const rows = await listSales(req.tenantId, filters)
 

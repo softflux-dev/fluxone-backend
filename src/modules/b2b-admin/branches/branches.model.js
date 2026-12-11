@@ -82,6 +82,7 @@ const branchSelect = `
   COALESCE(b.working_days, ARRAY[]::text[]) AS "workingDays",
   b.created_at AS "createdAt",
   u.id AS "managerUserId",
+  employee_display_identity(b.tenant_id, u.id) AS "managerEmployee",
   u.full_name AS "managerName",
   u.email AS "managerEmail",
   u.phone AS "managerContact",
@@ -115,6 +116,7 @@ function mapBranchRow(row) {
     manager: row.managerUserId
       ? {
           id: row.managerUserId,
+          employee: row.managerEmployee ? { ...row.managerEmployee, imageUrl: normalizeImageUrl(row.managerEmployee.imageUrl) } : null,
           name: row.managerName || '',
           email: row.managerEmail || '',
           contact: row.managerContact || '',
@@ -203,6 +205,7 @@ export async function listBranches(tenantId, filters = {}) {
         COALESCE(b.working_days, ARRAY[]::text[]) AS "workingDays",
         b.created_at AS "createdAt",
         u.id AS "managerUserId",
+        employee_display_identity(b.tenant_id, u.id) AS "managerEmployee",
         u.full_name AS "managerName",
         u.email AS "managerEmail",
         u.phone AS "managerContact",

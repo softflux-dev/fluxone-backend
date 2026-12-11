@@ -10,6 +10,18 @@ function normalizeSaleSearchQuery(value) {
 }
 
 export async function listSales(tenantId, filters = {}) {
+  const { includeEmployee = false } = filters
+  const cashierColumns = includeEmployee
+    ? `seller.identity ->> 'fullName' AS "cashierName", seller.identity AS "employee"`
+    : 'u.full_name AS "cashierName"'
+  const cashierJoin = includeEmployee
+    ? `CROSS JOIN LATERAL (
+        SELECT historical_employee_display(
+          s.employee_snapshot, employee_display_identity(s.tenant_id, NULL, s.staff_id)
+        ) AS identity
+      ) seller`
+    : 'LEFT JOIN users u ON u.id = s.staff_id AND u.tenant_id = s.tenant_id'
+
   let query = `
     SELECT 
       s.id,
@@ -22,7 +34,7 @@ export async function listSales(tenantId, filters = {}) {
       s.paid_amount AS "paidAmount",
       s.return_amount AS "returnAmount",
       s.status,
-      u.full_name AS \"cashierName\",
+      ${cashierColumns},
       COALESCE(s.currency, 'PKR') AS currency,
       COALESCE(
         json_agg(
@@ -50,7 +62,7 @@ export async function listSales(tenantId, filters = {}) {
         '[]'
       ) AS "items"
     FROM sales s
-    LEFT JOIN users u ON u.id = s.staff_id AND u.tenant_id = s.tenant_id
+    ${cashierJoin}
     LEFT JOIN sale_items si ON si.sale_id = s.id AND si.tenant_id = s.tenant_id
     LEFT JOIN products p ON p.id = si.product_id AND p.tenant_id = si.tenant_id
     LEFT JOIN products parent ON parent.id = p.parent_id AND parent.tenant_id = p.tenant_id
@@ -69,10 +81,21 @@ export async function listSales(tenantId, filters = {}) {
     const idx = params.length + 1
     query += ` AND (
       s.sale_number ILIKE $${idx}
+      OR s.display_id ILIKE $${idx}
+      OR s.legacy_id ILIKE $${idx}
       OR s.id::text ILIKE $${idx}
       OR ('SAL-' || COALESCE(s.sale_number, '')) ILIKE $${idx}
       OR ('TRK-' || COALESCE(s.sale_number, '')) ILIKE $${idx}
-    )`
+    `
+    if (includeEmployee) {
+      params.push(`%${normalizeSearchQuery(filters.q)}%`)
+      const employeeIdx = params.length + 1
+      query += `
+        OR seller.identity ->> 'fullName' ILIKE $${employeeIdx}
+        OR seller.identity ->> 'employeeId' ILIKE $${employeeIdx}
+      `
+    }
+    query += ')'
   }
 
   // Date range: from/to inclusive. Legacy `date` = single day (from=to).
@@ -132,7 +155,8 @@ export async function listSales(tenantId, filters = {}) {
     )`
   }
 
-  query += ` GROUP BY s.id, u.full_name ORDER BY s.sold_at DESC`
+  const cashierGroup = includeEmployee ? 'seller.identity' : 'u.full_name'
+  query += ` GROUP BY s.id, ${cashierGroup} ORDER BY s.sold_at DESC`
 
   const { rows } = await tenantQuery(tenantId, query, params)
   // Sale-level tag: pending | approved | rejected | superseded when any line sold at a disputed POS price

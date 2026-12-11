@@ -24,7 +24,7 @@ export async function managerLeavesList(req, res) {
   const filtered = q
     ? mapped.filter((row) => {
         const name = String(row.managerName || '').toLowerCase()
-        return matchesDisplayRef(row.id, q, 'LV') || name.includes(q)
+        return row.display_id?.toLowerCase().includes(q) || matchesDisplayRef(row.id, q, 'LV') || name.includes(q) || row.employee?.employeeId?.toLowerCase().includes(q)
       })
     : mapped
 
