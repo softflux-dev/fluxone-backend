@@ -188,6 +188,7 @@ export async function listBranches(tenantId, filters = {}) {
               AND (
                 u.full_name ILIKE '%' || $3 || '%'
                 OR u.email ILIKE '%' || $3 || '%'
+                OR u.display_id ILIKE '%' || $3 || '%'
               )
           )
         )
@@ -250,6 +251,7 @@ export async function listBranches(tenantId, filters = {}) {
           OR COALESCE(b.location, '') ILIKE '%' || $3 || '%'
           OR COALESCE(u.full_name, '') ILIKE '%' || $3 || '%'
           OR COALESCE(u.email, '') ILIKE '%' || $3 || '%'
+          OR u.display_id ILIKE '%' || $3 || '%'
         )
       ORDER BY b.name ASC, b.created_at ASC
       LIMIT $5 OFFSET $6

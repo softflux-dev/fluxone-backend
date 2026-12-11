@@ -118,6 +118,7 @@ export async function listApprovals(
       )
       SELECT g.id, g.product_id AS "productId", g.branch_id AS "branchId",
              p.name, p.variant_label AS "variantLabel", p.item_code AS "itemCode",
+             p.display_id AS "productDisplayId",
              p.type AS "productType", p.image_url AS "imageUrl",
              g.old_price AS "oldPrice", g.new_price AS "newPrice",
              COALESCE(g.changed_by, u.full_name) AS "changedBy",
@@ -147,7 +148,9 @@ export async function listApprovals(
           AND s.sold_at >= g.changed_at
           AND (g.resolved_at IS NULL OR s.sold_at < g.resolved_at)
       ) sales ON true
-      WHERE ($4::text IS NULL OR p.name ILIKE '%' || $4 || '%' OR p.item_code ILIKE '%' || $4 || '%' OR p.barcode ILIKE '%' || $4 || '%' OR COALESCE(g.changed_by, u.full_name, '') ILIKE '%' || $4 || '%'
+      WHERE ($4::text IS NULL OR p.name ILIKE '%' || $4 || '%' OR p.item_code ILIKE '%' || $4 || '%'
+        OR p.display_id ILIKE '%' || $4 || '%'
+        OR p.legacy_id ILIKE '%' || $4 || '%' OR p.barcode ILIKE '%' || $4 || '%' OR COALESCE(g.changed_by, u.full_name, '') ILIKE '%' || $4 || '%'
         OR COALESCE(g.employee_snapshot, employee_display_identity($1, g.changed_by_user_id))
           ->> 'employeeId' ILIKE '%' || $4 || '%')
         AND ($5::date IS NULL OR g.changed_at >= $5::date)

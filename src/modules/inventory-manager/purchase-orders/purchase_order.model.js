@@ -501,6 +501,7 @@ export async function getPurchaseOrderById(tenantId, id, { branchId = null } = {
           poi.product_id AS "productId",
           p.name,
           p.item_code AS "itemCode",
+          p.display_id AS "productDisplayId",
           poi.scale,
           poi.quantity,
           poi.received_quantity AS "receivedQuantity",
@@ -702,6 +703,7 @@ export async function priceHistory(tenantId, id, { branchId = null } = {}) {
         productId: line.productId,
         name: line.name,
         itemCode: line.itemCode,
+        productDisplayId: line.productDisplayId,
         scale: line.scale,
         lastPurchasePrice: last,
         currentPurchasePrice: current,
@@ -1289,12 +1291,13 @@ function escapeHtml(value) {
 export async function buildPurchaseOrderPrint(tenantId, id, { branchId = null } = {}) {
   const order = await getPurchaseOrderById(tenantId, id, { branchId })
   if (!order) return null
+  const orderReference = order.display_id || order.orderNumber
 
   const lineRows = order.lines
     .map(
       (line) => `
         <tr>
-          <td>${escapeHtml(line.name)} (${escapeHtml(line.itemCode)})</td>
+          <td>${escapeHtml(line.name)} (${escapeHtml(line.productDisplayId || line.itemCode)})</td>
           <td>${escapeHtml(line.supplierCompanyName || '')}</td>
           <td>${escapeHtml(line.quantity)}</td>
           <td>${escapeHtml(line.unitCost)}</td>
@@ -1307,7 +1310,7 @@ export async function buildPurchaseOrderPrint(tenantId, id, { branchId = null } 
 <html>
   <head>
     <meta charset="utf-8" />
-    <title>Order Request ${escapeHtml(order.orderNumber)}</title>
+    <title>Order Request ${escapeHtml(orderReference)}</title>
     <style>
       body { font-family: Arial, sans-serif; margin: 24px; color: #111; }
       h1 { margin-bottom: 4px; }
@@ -1317,7 +1320,7 @@ export async function buildPurchaseOrderPrint(tenantId, id, { branchId = null } 
     </style>
   </head>
   <body>
-    <h1>Order Request ${escapeHtml(order.orderNumber)}</h1>
+    <h1>Order Request ${escapeHtml(orderReference)}</h1>
     <p><strong>Status:</strong> ${escapeHtml(order.status)}</p>
     <p><strong>Submitted by:</strong> ${escapeHtml(order.createdByName || '—')}</p>
     ${order.explanation ? `<p><strong>Explanation:</strong> ${escapeHtml(order.explanation)}</p>` : ''}

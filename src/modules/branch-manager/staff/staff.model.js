@@ -70,6 +70,7 @@ const staffSelect = `
   COALESCE(d.name, s.designation) AS "designation",
   s.hardware_device_id AS "hardwareDeviceId",
   hw.code AS "hardwareCode",
+  hw.display_id AS "hardwareDisplayId",
   hw.name AS "hardwareName",
   hw.type AS "hardwareType",
   hw.image_url AS "hardwareImageUrl",
