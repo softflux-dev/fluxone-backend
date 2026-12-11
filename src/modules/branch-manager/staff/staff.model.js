@@ -62,6 +62,7 @@ async function assertSingleInventoryManager(
 
 const staffSelect = `
   s.id,
+  s.display_id,
   s.image_url AS "imageUrl",
   COALESCE(s.joined_at, s.created_at) AS "joiningDate",
   s.created_at AS "createdAt",
@@ -185,6 +186,8 @@ const staffListWhereSql = `
           OR u.full_name ILIKE '%' || $2 || '%'
           OR u.email ILIKE '%' || $2 || '%'
           OR s.id::text ILIKE '%' || $2 || '%'
+          OR s.display_id ILIKE '%' || $2 || '%'
+          OR s.legacy_id ILIKE '%' || $2 || '%'
           OR (
             $3::text IS NOT NULL
             AND REPLACE(LOWER(s.id::text), '-', '') ILIKE '%' || $3 || '%'

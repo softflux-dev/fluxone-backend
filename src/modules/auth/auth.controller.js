@@ -196,6 +196,9 @@ export async function login(req, res) {
   }
 
   const user = matched[0]
+  if (user.tenantStatus === 'blocked') {
+    return fail(res, 'This company has been blocked. Contact support.', 403, { code: 'TENANT_BLOCKED' })
+  }
   if (user.branchId && user.branchStatus === 'blocked') {
     return fail(
       res,
@@ -232,6 +235,10 @@ export async function updateMe(req, res) {
 
   if (!fullName && !loginId && !newPassword && !imageUrl) {
     return fail(res, 'name, id, password, or image is required', 422)
+  }
+  // Company Admin identity details are changed through a reviewed change request (Super Admin approves).
+  if (req.user.role === ROLES.B2B_ADMIN && (fullName || loginId || imageUrl)) {
+    return fail(res, 'Profile details are changed by submitting a change request for review.', 403)
   }
 
   // Capture the current email before any self-profile update so we can detect a change.

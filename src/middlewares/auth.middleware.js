@@ -25,6 +25,11 @@ export async function authMiddleware(req, res, next) {
       return error(res, 'Invalid or expired token', 401)
     }
 
+    // Checked before revocation: blocking a company revokes its sessions, and a POS that was offline must still learn why.
+    if (session.tenantStatus === 'blocked') {
+      return error(res, 'This company has been blocked. Contact support.', 403, { code: 'TENANT_BLOCKED' })
+    }
+
     if (session.revokedAt) {
       return error(res, 'Invalid or expired token', 401)
     }
@@ -59,7 +64,7 @@ export async function authMiddleware(req, res, next) {
     req.sessionId = session.id
 
     // Sliding expiry — best-effort; auth still succeeds if touch fails.
-    // Throttled: one UPDATE per session per minute instead of one per request.
+    // Throttled:  per session one UPDATE per minute instead of one per request.
     const lastSeen = session.lastSeenAt ? new Date(session.lastSeenAt).getTime() : 0
     if (now - lastSeen > 60_000) {
       session.lastSeenAt = new Date(now)

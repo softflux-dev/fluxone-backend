@@ -1067,6 +1067,7 @@ export async function listSalesForPosPull(tenantId, { branchId, page = 1, limit 
       WITH ranked AS (
         SELECT
           s.id,
+          s.display_id,
           s.sale_number AS "saleNumber",
           s.status,
           s.invoice_type AS "invoiceType",
@@ -1173,6 +1174,7 @@ export async function listSalesForPosPull(tenantId, { branchId, page = 1, limit 
     const type = mapPosInvoiceType(row)
     return {
       saleId: row.id,
+      display_id: row.display_id,
       saleNumber: row.saleNumber,
       status: row.status,
       type,
@@ -1275,6 +1277,7 @@ async function fetchBootstrapProducts(tenantId, branchId, since = null) {
         p.category_id AS "categoryId",
         p.subcategory_id AS "subcategoryId",
         p.branch_id AS "branchId",
+        p.display_id AS "display_id",
         p.parent_id AS "parentId",
         p.variant_label AS "variantLabel",
         p.offer_id AS "offerId",

@@ -751,7 +751,7 @@ async function insertProductRow(client, tenantId, row) {
         $22, $23, COALESCE($24::timestamptz, now())
       )
       RETURNING
-        id, name, item_code AS "itemCode", barcode, type, status, branch_id AS "branchId",
+        id, display_id, name, item_code AS "itemCode", barcode, type, status, branch_id AS "branchId",
         parent_id AS "parentId", creation_batch_id AS "creationBatchId",
         variant_label AS "variantLabel", quantity, reorder_point AS "reorderPoint",
         daily_price_change AS "dailyPriceChange", created_at AS "createdAt"

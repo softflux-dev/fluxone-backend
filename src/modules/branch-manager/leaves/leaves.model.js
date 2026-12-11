@@ -2,6 +2,7 @@ import { tenantQuery } from '../../../config/db.js'
 
 const LEAVE_SELECT = `
   l.id,
+  l.display_id,
   l.leave_for AS "leaveFor",
   l.branch_id AS "branchId",
   l.staff_id AS "staffId",

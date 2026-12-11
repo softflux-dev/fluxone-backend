@@ -58,6 +58,7 @@ async function insertOrderEvent(client, tenantId, { purchaseOrderId, eventType, 
     `
       SELECT
         order_number AS "orderNumber",
+        display_id AS "displayId",
         branch_id AS "branchId"
       FROM purchase_orders
       WHERE tenant_id = $1 AND id = $2
@@ -68,7 +69,7 @@ async function insertOrderEvent(client, tenantId, { purchaseOrderId, eventType, 
   const order = orderRows[0]
   if (!order?.branchId) return
 
-  const orderRef = order.orderNumber || purchaseOrderId
+  const orderRef = order.displayId || order.orderNumber || purchaseOrderId
   let action = 'order_edit'
   let actionText = `Updated order ${orderRef}.`
   // Snapshot status after this event — powers Admin Logs Order Status filter (§3.2)
@@ -347,6 +348,7 @@ export async function listPurchaseOrders(
       SELECT
         po.id,
         po.order_number AS "orderNumber",
+        po.display_id,
         po.status,
         po.explanation,
         po.created_at AS "createdAt",
@@ -397,6 +399,8 @@ export async function listPurchaseOrders(
         AND (
           $2::text IS NULL
           OR po.order_number ILIKE '%' || $2 || '%'
+          OR po.display_id ILIKE '%' || $2 || '%'
+          OR po.legacy_id ILIKE '%' || $2 || '%'
           OR s.company_name ILIKE '%' || $2 || '%'
           OR creator.full_name ILIKE '%' || $2 || '%'
         )
@@ -430,6 +434,7 @@ export async function getPurchaseOrderById(tenantId, id, { branchId = null } = {
       SELECT
         po.id,
         po.order_number AS "orderNumber",
+        po.display_id,
         po.status,
         po.explanation,
         po.created_at AS "createdAt",
@@ -578,7 +583,7 @@ export async function generatePurchaseOrder(tenantId, payload) {
           status, created_by
         )
         VALUES ($1, $2, $3, $4, $5, $6, $7)
-        RETURNING id, order_number AS "orderNumber", status, created_by AS "createdBy", branch_id AS "branchId"
+        RETURNING id, display_id, order_number AS "orderNumber", status, created_by AS "createdBy", branch_id AS "branchId"
       `,
       [
         payload.branchId,

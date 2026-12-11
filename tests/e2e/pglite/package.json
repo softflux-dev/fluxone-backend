@@ -1,0 +1,10 @@
+{
+  "name": "fluxone-e2e-pglite",
+  "private": true,
+  "type": "module",
+  "description": "Throwaway in-memory Postgres for the end-to-end suites. Never touches staging or production.",
+  "dependencies": {
+    "@electric-sql/pglite": "^0.6.3",
+    "@electric-sql/pglite-socket": "^0.3.3"
+  }
+}

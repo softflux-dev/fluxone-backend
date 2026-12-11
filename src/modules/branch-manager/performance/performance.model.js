@@ -386,6 +386,7 @@ export async function listRoster(tenantId, { branchId, actorUserId }) {
     `
       SELECT
         s.id AS "staffId",
+        s.display_id,
         s.user_id AS "userId",
         s.branch_id AS "branchId",
         u.full_name AS "fullName",
@@ -443,6 +444,7 @@ export async function listRoster(tenantId, { branchId, actorUserId }) {
 
     return {
       staffId: row.staffId,
+      display_id: row.display_id,
       userId: row.userId,
       branchId: row.branchId,
       fullName: row.fullName,
@@ -618,6 +620,7 @@ export async function getEmployeePerformanceDetail(
     `
       SELECT
         s.id AS "staffId",
+        s.display_id,
         s.user_id AS "userId",
         s.branch_id AS "branchId",
         s.status,
@@ -720,6 +723,7 @@ export async function getEmployeePerformanceDetail(
   return {
     employee: {
       staffId: employee.staffId,
+      display_id: employee.display_id,
       fullName: employee.fullName,
       imageUrl: employee.imageUrl,
       designation: employee.designation,

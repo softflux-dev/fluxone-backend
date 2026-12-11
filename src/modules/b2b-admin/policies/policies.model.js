@@ -4,6 +4,7 @@ function mapPolicyRow(row) {
   if (!row) return null
   return {
     id: row.id,
+    display_id: row.display_id,
     name: row.name || '',
     detail: row.detail || '',
     category: row.category || '',
@@ -17,6 +18,7 @@ function mapPolicyRow(row) {
 
 const POLICY_SELECT = `
   id,
+  display_id,
   name,
   detail,
   category,
@@ -47,6 +49,8 @@ export async function listPolicies(tenantId, filters = {}) {
           OR detail ILIKE '%' || $3 || '%'
           OR COALESCE(category, '') ILIKE '%' || $3 || '%'
           OR id::text ILIKE '%' || $3 || '%'
+          OR display_id ILIKE '%' || $3 || '%'
+          OR legacy_id ILIKE '%' || $3 || '%'
         )
     `,
     [category, q],
@@ -65,6 +69,8 @@ export async function listPolicies(tenantId, filters = {}) {
           OR detail ILIKE '%' || $3 || '%'
           OR COALESCE(category, '') ILIKE '%' || $3 || '%'
           OR id::text ILIKE '%' || $3 || '%'
+          OR display_id ILIKE '%' || $3 || '%'
+          OR legacy_id ILIKE '%' || $3 || '%'
         )
       ORDER BY created_at DESC, name ASC
       LIMIT $4 OFFSET $5

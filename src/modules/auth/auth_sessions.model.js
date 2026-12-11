@@ -76,13 +76,16 @@ export async function findActiveByTokenHash(tokenHash) {
         u.is_active AS "isActive",
         u.branch_id AS "branchId",
         r.slug AS role,
-        b.status AS "branchStatus"
+        b.status AS "branchStatus",
+        t.status AS "tenantStatus"
       FROM auth_sessions s
       JOIN users u
         ON u.id = s.user_id
        AND u.tenant_id = s.tenant_id
       JOIN roles r
         ON r.id = u.role_id
+      JOIN tenants t
+        ON t.id = s.tenant_id
       LEFT JOIN branches b
         ON b.id = u.branch_id
        AND b.tenant_id = u.tenant_id
@@ -159,6 +162,16 @@ export async function revokeAllForUser(userId, tenantId) {
         AND revoked_at IS NULL
     `,
     [userId, tenantId],
+  )
+  return rowCount
+}
+
+// Company blocked by the Super Admin: sign every user of the tenant out at once.
+export async function revokeAllForTenant(tenantId) {
+  sessionCache.clear()
+  const { rowCount } = await query(
+    `UPDATE auth_sessions SET revoked_at = NOW() WHERE tenant_id = $1 AND revoked_at IS NULL`,
+    [tenantId],
   )
   return rowCount
 }
