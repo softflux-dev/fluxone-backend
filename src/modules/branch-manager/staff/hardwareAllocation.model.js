@@ -110,7 +110,7 @@ export async function listActiveAllocationsForDevices(
   return rows.map(mapAllocationRow)
 }
 
-export async function getActiveAllocationForStaff(client, tenantId, staffId) {
+export async function getActiveAllocationForStaff(client, tenantId, staffId, hardwareId = null) {
   const { rows } = await tenantClientQuery(
     client,
     tenantId,
@@ -128,10 +128,11 @@ export async function getActiveAllocationForStaff(client, tenantId, staffId) {
       WHERE a.tenant_id = $1
         AND a.staff_id = $2
         AND a.status = 'active'
+        AND ($3::uuid IS NULL OR a.hardware_id = $3)
       ORDER BY a.created_at DESC
       LIMIT 1
     `,
-    [staffId],
+    [staffId, hardwareId],
   )
   return mapAllocationRow(rows[0] || null)
 }
@@ -274,48 +275,28 @@ export async function releaseActiveAllocationsForStaff(client, tenantId, staffId
   )
 }
 
-// Replace staff's active allocation (or clear when hardwareDeviceId is null).
-// Release + insert run in the caller's transaction so device change is atomic.
-export async function upsertStaffHardwareAllocation(
+// Replace the validated set in the caller's transaction.
+export async function replaceStaffHardwareAllocations(
   client,
   tenantId,
   {
     branchId,
     staffId,
     role,
-    hardwareDeviceId,
+    assignments,
     workingDays,
     scheduleStart,
     scheduleEnd,
-    allocationStart = null,
-    allocationEnd = null,
   },
 ) {
   await releaseActiveAllocationsForStaff(client, tenantId, staffId)
 
-  if (!hardwareDeviceId) return null
+  if (!assignments.length) return
 
   const mode = hardwareModeForRole(role)
   const days = normalizeWorkingDays(workingDays)
 
-  // IM / optional: persist full shift. Cashier: persist selected slot (required).
-  const persistStart =
-    role === ROLES.CASHIER ? allocationStart : scheduleStart
-  const persistEnd = role === ROLES.CASHIER ? allocationEnd : scheduleEnd
-
-  await assertHardwareAllocationAvailable(client, tenantId, {
-    branchId,
-    hardwareDeviceId,
-    role,
-    workingDays: days,
-    scheduleStart,
-    scheduleEnd,
-    allocationStart: role === ROLES.CASHIER ? persistStart : null,
-    allocationEnd: role === ROLES.CASHIER ? persistEnd : null,
-    excludeStaffId: staffId,
-  })
-
-  const { rows } = await tenantClientQuery(
+  await tenantClientQuery(
     client,
     tenantId,
     `
@@ -323,36 +304,28 @@ export async function upsertStaffHardwareAllocation(
         tenant_id, branch_id, staff_id, hardware_id,
         working_days, start_time, end_time, mode, status
       )
-      VALUES ($1, $2, $3, $4::uuid, $5::text[], $6::time, $7::time, $8, 'active')
-      RETURNING
-        id,
-        staff_id AS "staffId",
-        hardware_id AS "hardwareId",
-        working_days AS "workingDays",
-        start_time AS "startTime",
-        end_time AS "endTime",
-        mode,
-        status
+      SELECT $1, $2, $3, device.id, $5::text[], device.start_time, device.end_time, $6, 'active'
+      FROM jsonb_to_recordset($4::jsonb) AS device(id uuid, start_time time, end_time time)
     `,
     [
       branchId,
       staffId,
-      hardwareDeviceId,
+      JSON.stringify(assignments.map((assignment) => ({
+        id: assignment.hardwareDeviceId,
+        start_time: role === ROLES.CASHIER ? assignment.allocationStart : scheduleStart,
+        end_time: role === ROLES.CASHIER ? assignment.allocationEnd : scheduleEnd,
+      }))),
       days,
-      persistStart,
-      persistEnd,
       mode,
     ],
   )
-
-  return mapAllocationRow(rows[0])
 }
 
 // Swap the holder's device in place. The old device stays assigned until the replacement is saved.
 export async function reallocateStaffHardware(
   tenantId,
   staffId,
-  { hardwareDeviceId, hardwareAllocationStart = null, hardwareAllocationEnd = null },
+  { hardwareDeviceId, sourceHardwareDeviceId, hardwareAllocationStart = null, hardwareAllocationEnd = null },
 ) {
   return withTransaction(async (client) => {
     const { rows } = await tenantClientQuery(
@@ -362,6 +335,7 @@ export async function reallocateStaffHardware(
         SELECT
           s.id,
           s.branch_id AS "branchId",
+          s.hardware_device_id AS "primaryHardwareId",
           s.schedule_start AS "scheduleStart",
           s.schedule_end AS "scheduleEnd",
           s.working_days AS "workingDays",
@@ -377,13 +351,14 @@ export async function reallocateStaffHardware(
     const staff = rows[0]
     if (!staff) throw httpError(404, 'Staff not found')
 
-    const current = await getActiveAllocationForStaff(client, tenantId, staffId)
+    const current = await getActiveAllocationForStaff(
+      client, tenantId, staffId, sourceHardwareDeviceId || staff.primaryHardwareId || null,
+    )
     if (!current) {
       throw httpError(409, 'This employee has no active hardware to reallocate')
     }
-    if (String(current.hardwareId) === String(hardwareDeviceId)) {
-      throw httpError(400, 'Choose a different hardware device')
-    }
+    const alreadyAssigned = await getActiveAllocationForStaff(client, tenantId, staffId, hardwareDeviceId)
+    if (alreadyAssigned) throw httpError(400, 'Choose a device not already assigned to this employee')
 
     await assertHardwareAllocationAvailable(client, tenantId, {
       branchId: staff.branchId,
@@ -425,8 +400,9 @@ export async function reallocateStaffHardware(
         UPDATE staff
         SET hardware_device_id = $3
         WHERE tenant_id = $1 AND id = $2
+          AND (hardware_device_id IS NULL OR hardware_device_id = $4)
       `,
-      [staffId, String(hardwareDeviceId)],
+      [staffId, String(hardwareDeviceId), String(current.hardwareId)],
     )
 
     return {

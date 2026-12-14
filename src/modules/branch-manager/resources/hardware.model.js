@@ -254,7 +254,14 @@ export async function getHardwareById(tenantId, id, { branchId } = {}) {
       FROM branch_hardware h
       LEFT JOIN staff s
         ON s.tenant_id = h.tenant_id
-       AND s.hardware_device_id = h.id::text
+       AND s.branch_id = h.branch_id
+       AND (
+         s.hardware_device_id = h.id::text OR EXISTS (
+           SELECT 1 FROM hardware_allocations a
+           WHERE a.tenant_id = h.tenant_id AND a.branch_id = h.branch_id
+             AND a.hardware_id = h.id AND a.staff_id = s.id AND a.status = 'active'
+         )
+       )
        AND s.status NOT IN ('inactive', 'blocked')
       LEFT JOIN users u
         ON u.id = s.user_id

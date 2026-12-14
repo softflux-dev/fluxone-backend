@@ -879,6 +879,7 @@ export async function listLedger(tenantId, filters = {}) {
         l.unit_cost AS "unitCost",
         l.to_branch_id AS "toBranchId",
         l.control_source AS "controlSource",
+        sale.display_id AS "saleDisplayId",
         p.name AS "productName",
         p.image_url AS "imageUrl",
         p.type AS "productType",
@@ -898,6 +899,35 @@ export async function listLedger(tenantId, filters = {}) {
       LEFT JOIN categories sub ON sub.id = p.subcategory_id AND sub.tenant_id = l.tenant_id
       LEFT JOIN suppliers s ON s.id = l.supplier_id AND s.tenant_id = l.tenant_id
       LEFT JOIN users du ON du.id = l.damaged_by_user_id AND du.tenant_id = l.tenant_id
+      LEFT JOIN pos_sync_events sale_event
+        ON sale_event.id = l.pos_event_id
+       AND sale_event.tenant_id = l.tenant_id
+       AND sale_event.event_type = 'sale'
+       AND l.movement_type = 'out'
+      LEFT JOIN LATERAL (
+        SELECT sl.display_id
+        FROM sales sl
+        WHERE sl.tenant_id = sale_event.tenant_id
+          AND sl.branch_id = sale_event.branch_id
+          AND (
+            sl.pos_event_id = sale_event.id
+            -- Refunds and exchanges can replace the sale header's original event ID.
+            OR sl.sale_number = COALESCE(
+              NULLIF(sale_event.payload->>'saleNumber', ''),
+              NULLIF(sale_event.payload->>'invoiceId', '')
+            )
+          )
+        ORDER BY (sl.pos_event_id = sale_event.id) DESC NULLS LAST,
+          CASE sl.status
+            WHEN 'completed' THEN 0
+            WHEN 'partial_refund' THEN 1
+            WHEN 'refunded' THEN 2
+            ELSE 3
+          END,
+          sl.created_at ASC,
+          sl.id ASC
+        LIMIT 1
+      ) sale ON true
       ${LEDGER_LIST_WHERE}
       ORDER BY l.created_at DESC
       LIMIT $17 OFFSET $18
