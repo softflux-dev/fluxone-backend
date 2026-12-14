@@ -34,7 +34,7 @@ export const listSalesSchema = z.object({
     }),
 })
 
-export const refundSaleSchema = z.object({
+export const saleIdSchema = z.object({
   body: empty,
   query: empty,
   params: idParams,
