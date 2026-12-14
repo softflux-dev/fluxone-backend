@@ -13,6 +13,19 @@ const currency = z.enum(SUPPORTED_CURRENCIES.map((c) => c.code), { error: 'Choos
 const idParams = z.object({ id: z.guid() })
 
 export const loginSchema = wrap(z.object({ email, password }))
+export const forgotPasswordSchema = wrap(z.object({ email }))
+export const verifyOtpSchema = wrap(z.object({
+  email,
+  otp: z.string().trim().regex(/^\d{6}$/, 'Enter the 6-digit code'),
+}))
+export const resetPasswordSchema = wrap(z.object({
+  resetToken: z.string().regex(/^[A-Za-z0-9_-]{43}$/, 'Request a new verification code'),
+  newPassword: password.refine((value) => Buffer.byteLength(value) <= 72, 'Password must be at most 72 bytes'),
+  confirmPassword: password,
+}).refine((body) => body.newPassword === body.confirmPassword, {
+  message: 'Passwords do not match',
+  path: ['confirmPassword'],
+}))
 
 const companyFields = {
   name: text(100, 'Company name').min(1, 'Enter the company name'),

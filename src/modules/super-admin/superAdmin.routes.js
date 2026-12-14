@@ -5,12 +5,17 @@ import { authLimiter } from '../../middlewares/rateLimit.middleware.js'
 import { superAdminAuth } from './superAdmin.middleware.js'
 import * as c from './superAdmin.controller.js'
 import * as c2 from './requests.controller.js'
+import * as passwordReset from './passwordReset.controller.js'
+import { recoveryLimits as recovery } from './passwordReset.middleware.js'
 import * as v from './superAdmin.validator.js'
 
 const router = Router()
 const h = asyncHandler
 
 router.post('/auth/login', authLimiter, validate(v.loginSchema), h(c.login))
+router.post('/auth/forgot-password', recovery.sendIp, validate(v.forgotPasswordSchema), recovery.sendEmail, h(passwordReset.sendOtp))
+router.post('/auth/verify-otp', recovery.verifyIp, validate(v.verifyOtpSchema), recovery.verifyEmail, h(passwordReset.verifyOtp))
+router.post('/auth/reset-password', recovery.resetIp, validate(v.resetPasswordSchema), h(passwordReset.resetPassword))
 
 // Everything below needs a Super Admin session.
 router.use(superAdminAuth)
