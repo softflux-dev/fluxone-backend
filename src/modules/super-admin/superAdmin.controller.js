@@ -11,7 +11,7 @@ import {
 import { clearLoginFailures, isLoginLocked, recordLoginFailure } from '../../services/authLockout.service.js'
 import { revokeAllForTenant, revokeAllForUser } from '../auth/auth_sessions.model.js'
 import {
-  sendAdminDetailsUpdatedEmail, sendAdminEmailChangedEmails, sendSetPasswordEmail, sendSuperAdminOtpEmail,
+  sendAdminDetailsUpdatedEmail, sendAdminEmailChangedEmails, sendCompanyAccessEmail, sendSetPasswordEmail, sendSuperAdminOtpEmail,
 } from '../../mail/mail.service.js'
 import * as m from './superAdmin.model.js'
 import { broadcastTenantBlock } from '../sync/syncHub.js'
@@ -280,7 +280,9 @@ export async function setBlocked(req, res, blocked) {
     // Every role of the company (Company Admin, Branch Admins, staff…) is signed out at once.
     if (blocked) await revokeAllForTenant(id)
     broadcastTenantBlock(id, blocked)
-    return success(res, await m.getCompany(id))
+    const company = await m.getCompany(id)
+    inFlight(sendCompanyAccessEmail({ toEmail: company.admin.email, recipientName: company.admin.name, companyName: company.name, blocked }))
+    return success(res, company)
   } catch (err) {
     return failFromError(res, err, 'Could not update the company status')
   }

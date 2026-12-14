@@ -1,5 +1,14 @@
 // Plain-English names for the terse test labels, used only in RESULTS.md so QA can read them.
 export const NAMES = {
+  'block emails the Company Admin': 'Blocking a company emails its Company Admin (suspended)',
+  'unblock emails the Company Admin': 'Unblocking a company emails its Company Admin (restored)',
+  'request has a REQ- ID': 'A change request gets a REQ- ID',
+  'Super Admin is emailed about the new request': 'The Super Admin is emailed when a Company Admin submits a request',
+  'approval emails the Company Admin': 'Approving a request emails the Company Admin',
+  'approval shows in the Company Admin bell with the request ID': 'Approval appears in the Company Admin in-app notifications',
+  'rejection emails the Company Admin': 'Rejecting a request emails the Company Admin with the reason',
+  'rejection shows in the bell with the reason': 'Rejection appears in the in-app notifications with the reason',
+  'bell unread count includes both': 'The unread count includes both notices',
   'name case/space: 409 A company with this name or email already exists. Review before continuing.': 'Same company name with different capitals/spaces gets one generic duplicate message',
   'email case: 409 A company with this name or email already exists. Review before continuing.': 'Same admin email in capitals gets the same generic duplicate message',
   'bad password 401': 'Wrong password is refused',

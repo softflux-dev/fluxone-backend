@@ -8,7 +8,7 @@ import {
   buildSetPasswordEmail,
   buildSuperAdminOtpEmail,
   buildAdminEmailChangedEmail,
-  buildAdminDetailsUpdatedEmail,
+  buildAdminDetailsUpdatedEmail, buildChangeRejectedEmail, buildCompanyAccessEmail, buildNewChangeRequestEmail,
 } from './templates/superAdmin.email.js'
 import { buildPasswordResetOtpEmail } from './templates/password-reset-otp.email.js'
 import {
@@ -170,4 +170,16 @@ export async function sendAdminEmailChangedEmails({ oldEmail, newEmail, ...rest 
 export async function sendAdminDetailsUpdatedEmail(payload) {
   const { subject, text, html } = buildAdminDetailsUpdatedEmail(payload)
   return sendMail({ to: payload.toEmail, subject, text, html })
+}
+export async function sendChangeRejectedEmail(payload) {
+  const { subject, text, html } = buildChangeRejectedEmail(payload)
+  return sendMail({ to: payload.toEmail, subject, text, html })
+}
+export async function sendCompanyAccessEmail(payload) {
+  const { subject, text, html } = buildCompanyAccessEmail(payload)
+  return sendMail({ to: payload.toEmail, subject, text, html })
+}
+export async function sendNewChangeRequestEmail({ toEmails, ...rest }) {
+  const { subject, text, html } = buildNewChangeRequestEmail(rest)
+  return Promise.all(toEmails.map((to) => sendMail({ to, subject, text, html })))
 }

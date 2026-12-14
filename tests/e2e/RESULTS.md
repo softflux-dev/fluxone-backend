@@ -1,8 +1,8 @@
 # Automated test results
 
-Run on 2026-12-10T15:42:42.222Z against a throwaway in-memory Postgres (fresh database for every suite). Staging and production are never touched.
+Run on 2026-12-14T12:49:21.037Z against a throwaway in-memory Postgres (fresh database for every suite). Staging and production are never touched.
 
-## super-admin-core — 58/58 passed
+## super-admin-core — 60/60 passed
 
 | Area | Test case | Result |
 |---|---|---|
@@ -11,8 +11,10 @@ Run on 2026-12-10T15:42:42.222Z against a throwaway in-memory Postgres (fresh da
 | login | Signed-in Super Admin can load their own profile | PASS |
 | create company | Super Admin creates a company | PASS |
 | create company | New company has the right status, currency and admin details | PASS |
-| create company | Company ID is the 3-letter code made from its name (Acme Traders = ACM) | PASS |
+| create company | Company ID follows the standard format: code from the name + CMP (Acme Traders = ACM-CMP-00001) | PASS |
+| create company | The Company Admin gets an ID in the same format (ACM-ADM-00001) | PASS |
 | create company | Companies can be searched by their ID | PASS |
+| create company | Companies can be found by their admin's ID | PASS |
 | create company | A set-password email is sent to the admin | PASS |
 | duplicates are generic and normalised | Same company name with different capitals/spaces gets one generic duplicate message | PASS |
 | duplicates are generic and normalised | Same admin email in capitals gets the same generic duplicate message | PASS |
@@ -121,8 +123,27 @@ Run on 2026-12-10T15:42:42.222Z against a throwaway in-memory Postgres (fresh da
 | Photo change request is reviewed | Super Admin approves it | PASS |
 | Photo change request is reviewed | The approved photo shows on the admin profile at next sign-in | PASS |
 
+## notifications — 14/14 passed
+
+| Area | Test case | Result |
+|---|---|---|
+| block and unblock emails | Super Admin blocks a company | PASS |
+| block and unblock emails | Blocking a company emails its Company Admin (suspended) | PASS |
+| block and unblock emails | Super Admin unblocks the company | PASS |
+| block and unblock emails | Unblocking a company emails its Company Admin (restored) | PASS |
+| new request reaches the Super Admin | A change request gets a REQ- ID | PASS |
+| new request reaches the Super Admin | The Super Admin is emailed when a Company Admin submits a request | PASS |
+| approval | Super Admin approves a request | PASS |
+| approval | Approving a request emails the Company Admin | PASS |
+| approval | Approval appears in the Company Admin in-app notifications | PASS |
+| rejection | second request | PASS |
+| rejection | Super Admin rejects a request with a reason | PASS |
+| rejection | Rejecting a request emails the Company Admin with the reason | PASS |
+| rejection | Rejection appears in the in-app notifications with the reason | PASS |
+| rejection | The unread count includes both notices | PASS |
+
 ## Unit tests (validators, email templates, HTTP smoke, live-push hub)
 
-8 passed, 0 failed.
+12 passed, 0 failed.
 
-**Totals: 107 passed, 0 failed.**
+**Totals: 127 passed, 0 failed.**

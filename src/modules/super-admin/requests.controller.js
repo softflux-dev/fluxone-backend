@@ -3,7 +3,8 @@ import { fail, failFromError, success } from '../../utils/response.util.js'
 import { assertIdentityAvailable } from '../../utils/identity.util.js'
 import { buildPaginationMeta, parsePagination } from '../../utils/pagination.util.js'
 import { revokeAllForUser } from '../auth/auth_sessions.model.js'
-import { sendAdminDetailsUpdatedEmail, sendAdminEmailChangedEmails } from '../../mail/mail.service.js'
+import { sendAdminDetailsUpdatedEmail, sendAdminEmailChangedEmails, sendChangeRejectedEmail } from '../../mail/mail.service.js'
+import { createNotification } from '../notifications/notifications.model.js'
 import * as m from './superAdmin.model.js'
 import * as r from './requests.model.js'
 import { addClient, broadcast } from './events.hub.js'
@@ -12,6 +13,16 @@ const httpError = (status, message) => Object.assign(new Error(message), { statu
 const COLUMN = { name: 'full_name', phone: 'phone', designation: 'designation', image: 'image_url' }
 const LABEL = { name: 'Name', email: 'Email', phone: 'Phone Number', designation: 'Designation', image: 'Profile Image' }
 const quiet = (p) => p.catch((e) => console.error('[requests] background task failed:', e?.message))
+// In-app notification for the Company Admin (shown in their portal's bell, next to the email).
+const notifyAdmin = (after, approved) => quiet(createNotification(after.companyId, {
+  recipientUserId: after.userId,
+  type: approved ? 'change_request_approved' : 'change_request_rejected',
+  title: approved ? 'Change request approved' : 'Change request not approved',
+  body: approved ? `Your change request ${after.ref} was approved and your details were updated.` : `Your change request ${after.ref} was not approved. Reason: ${after.rejectReason}`,
+  linkPath: '/admin/profile',
+  entityType: 'profile_change_request',
+  entityId: after.id,
+}))
 export const pushCounts = () => quiet(r.requestCounts().then((c) => broadcast('requests', c)))
 
 export async function listRequests(req, res) {
@@ -52,10 +63,11 @@ export async function approveRequest(req, res) {
     const after = await r.getRequest(id)
     if (done.keys.includes('email')) {
       await revokeAllForUser(done.row.user_id, done.row.tenant_id)
-      quiet(sendAdminEmailChangedEmails({ recipientName: after.adminName, companyName: after.companyName, oldEmail: done.before.email, newEmail: after.adminEmail }))
+      quiet(sendAdminEmailChangedEmails({ recipientName: after.adminName, companyName: after.companyName, oldEmail: done.before.email, newEmail: after.adminEmail, requestRef: after.ref }))
     } else {
-      quiet(sendAdminDetailsUpdatedEmail({ toEmail: after.adminEmail, recipientName: after.adminName, companyName: after.companyName, changed: done.keys.map((k) => LABEL[k]) }))
+      quiet(sendAdminDetailsUpdatedEmail({ toEmail: after.adminEmail, recipientName: after.adminName, companyName: after.companyName, changed: done.keys.map((k) => LABEL[k]), requestRef: after.ref }))
     }
+    notifyAdmin(after, true)
     pushCounts()
     return success(res, after)
   } catch (err) {
@@ -75,8 +87,11 @@ export async function rejectRequest(req, res) {
       await run(`UPDATE profile_change_requests SET status='rejected', reject_reason=$2, decided_at=now() WHERE id=$1`, [id, reason])
       await m.logAudit(run, rows[0].tenant_id, 'Change Request Rejected', 'super_admin', reason)
     })
+    const after = await r.getRequest(id)
+    quiet(sendChangeRejectedEmail({ toEmail: after.adminEmail, recipientName: after.adminName, companyName: after.companyName, requestRef: after.ref, reason }))
+    notifyAdmin(after, false)
     pushCounts()
-    return success(res, await r.getRequest(id))
+    return success(res, after)
   } catch (err) {
     return failFromError(res, err, 'Could not reject the request')
   }
