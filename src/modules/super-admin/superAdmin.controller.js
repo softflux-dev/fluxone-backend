@@ -69,7 +69,10 @@ export async function login(req, res) {
 
   const token = generateOpaqueToken()
   const { expiresAt, absoluteExpiresAt } = buildSessionExpiryDates()
-  await m.createAdminSession({ id: newSessionId(), adminId: admin.id, tokenHash: hashToken(token), expiresAt, absoluteExpiresAt })
+  const created = await m.createAdminSession({
+    id: newSessionId(), adminId: admin.id, tokenHash: hashToken(token), expiresAt, absoluteExpiresAt, passwordHash: admin.passwordHash,
+  })
+  if (!created) return fail(res, 'Invalid email or password', 401)
   return success(res, { token, expiresAt: expiresAt.toISOString(), expiresIn: secondsUntil(expiresAt), user: publicAdmin(admin) })
 }
 

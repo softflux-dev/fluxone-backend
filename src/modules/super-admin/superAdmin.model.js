@@ -10,11 +10,15 @@ export const findAdminByEmail = async (email) =>
 export const findAdminById = async (id) =>
   (await query(`SELECT ${ADMIN_COLS} FROM super_admins WHERE id = $1 LIMIT 1`, [id])).rows[0] || null
 
-export async function createAdminSession({ id, adminId, tokenHash, expiresAt, absoluteExpiresAt }) {
-  await query(
-    `INSERT INTO super_admin_sessions (id, super_admin_id, token_hash, expires_at, absolute_expires_at) VALUES ($1,$2,$3,$4,$5)`,
-    [id, adminId, tokenHash, expiresAt, absoluteExpiresAt],
+export async function createAdminSession({ id, adminId, tokenHash, expiresAt, absoluteExpiresAt, passwordHash }) {
+  // Serialize with a password reset and recheck the credential used by bcrypt.
+  const { rowCount } = await query(
+    `INSERT INTO super_admin_sessions (id, super_admin_id, token_hash, expires_at, absolute_expires_at)
+     SELECT $1, id, $3, $4, $5 FROM super_admins
+      WHERE id = $2 AND password_hash = $6 AND is_active FOR SHARE`,
+    [id, adminId, tokenHash, expiresAt, absoluteExpiresAt, passwordHash],
   )
+  return rowCount === 1
 }
 
 export async function findAdminSession(tokenHash) {
@@ -31,13 +35,13 @@ export async function findAdminSession(tokenHash) {
 export const revokeAdminSession = (tokenHash) =>
   query(`UPDATE super_admin_sessions SET revoked_at = now() WHERE token_hash = $1 AND revoked_at IS NULL`, [tokenHash])
 
-export const revokeAllAdminSessions = (adminId) =>
-  query(`UPDATE super_admin_sessions SET revoked_at = now() WHERE super_admin_id = $1 AND revoked_at IS NULL`, [adminId])
+export const revokeAllAdminSessions = (adminId, run = query) =>
+  run(`UPDATE super_admin_sessions SET revoked_at = now() WHERE super_admin_id = $1 AND revoked_at IS NULL`, [adminId])
 
 export const updateAdminProfile = async (id, { name, phone, designation }) =>
   (await query(`UPDATE super_admins SET full_name=$2, phone=NULLIF($3,''), designation=NULLIF($4,'') WHERE id=$1 RETURNING ${ADMIN_COLS}`, [id, name, phone, designation])).rows[0]
 
-export const updateAdminPassword = (id, hash) => query(`UPDATE super_admins SET password_hash=$2 WHERE id=$1`, [id, hash])
+export const updateAdminPassword = (id, hash, run = query) => run(`UPDATE super_admins SET password_hash=$2 WHERE id=$1`, [id, hash])
 
 export const emailTaken = async (email, exceptId) =>
   (await query(`SELECT 1 FROM super_admins WHERE lower(email)=lower($1) AND id <> $2 LIMIT 1`, [email, exceptId])).rowCount > 0
