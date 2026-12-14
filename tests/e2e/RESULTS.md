@@ -1,6 +1,6 @@
 # Automated test results
 
-Run on 2026-12-14T12:49:21.037Z against a throwaway in-memory Postgres (fresh database for every suite). Staging and production are never touched.
+Run on 2026-12-14T12:51:06.954Z against a throwaway in-memory Postgres (fresh database for every suite). Staging and production are never touched.
 
 ## super-admin-core — 60/60 passed
 
