@@ -19,11 +19,13 @@ import { broadcastTenantBlock } from '../sync/syncHub.js'
 export const INVITE_TTL_HOURS = 72
 const OTP_TTL_MINUTES = 10
 const OTP_MAX_ATTEMPTS = 5
-// PM decision: never reveal whether the name or the email clashed.
+// Company updates use a shared message so they do not reveal which identity field clashed.
 const DUPLICATE_MESSAGE = 'A company with this name or email already exists. Review before continuing.'
+const COMPANY_NAME_EXISTS_MESSAGE = 'A company with this name already exists.'
 const LINK_EXPIRED = 'This link has expired or was already used. Ask your administrator to resend it.'
 
 const httpError = (status, message) => Object.assign(new Error(message), { status })
+const companyNameExistsError = () => Object.assign(httpError(409, COMPANY_NAME_EXISTS_MESSAGE), { apiCode: 'COMPANY_NAME_EXISTS' })
 const norm = (s) => String(s || '').trim().toLowerCase()
 const normSpaces = (s) => String(s || '').trim().replace(/\s+/g, ' ').toLowerCase()
 const inFlight = (p) => p.catch((e) => console.error('[super-admin] background task failed:', e?.message))
@@ -163,7 +165,7 @@ async function assertUnique(run, { name, adminEmail, exceptTenantId = null, exce
       throw e.status === 409 ? httpError(409, emailConflictMessage) : e
     }
   }
-  if (name != null && (await m.nameExists(run, name, exceptTenantId))) throw httpError(409, DUPLICATE_MESSAGE)
+  if (name != null && (await m.nameExists(run, name, exceptTenantId))) throw companyNameExistsError()
 }
 
 export async function createCompany(req, res) {
@@ -197,6 +199,7 @@ export async function createCompany(req, res) {
     inFlight(sendSetPasswordEmail({ toEmail: b.adminEmail, recipientName: b.adminName, companyName: company.name, link: inviteLink(token), expiresInHours: INVITE_TTL_HOURS }))
     return success(res, company, 201)
   } catch (err) {
+    if (err?.apiCode === 'COMPANY_NAME_EXISTS') return fail(res, err.message, err.status, { code: err.apiCode })
     return failFromError(res, err, 'Could not create the company')
   }
 }

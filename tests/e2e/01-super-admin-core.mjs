@@ -24,12 +24,12 @@ const link1 = log().match(/Stub set-password link (\S+)/g)?.pop()?.split(' ').po
 ok(link1 && link1.includes('/set-password?token='), 'invite link emailed (stub)')
 
 group('duplicate company names and login emails are normalized')
-for (const [label, patch, message] of [
-  ['name case/space', { name: '  acme   TRADERS ', adminEmail: 'other@x.example' }, 'A company with this name or email already exists. Review before continuing.'],
-  ['email case', { name: 'Other Co', adminEmail: 'AYESHA@acme.example ' }, 'An account with this email already exists.'],
+for (const [label, patch, message, code] of [
+  ['name case/space', { name: '  acme   TRADERS ', adminEmail: 'other@x.example' }, 'A company with this name already exists.', 'COMPANY_NAME_EXISTS'],
+  ['email case', { name: 'Other Co', adminEmail: 'AYESHA@acme.example ' }, 'An account with this email already exists.', null],
 ]) {
   const r = await call('POST', '/super-admin/companies', { ...body, ...patch }, T)
-  ok(r.s === 409 && r.e === message, `${label}: ${r.s} ${r.e}`)
+  ok(r.s === 409 && r.e === message && (code == null || r.j.code === code), `${label}: ${r.s} ${r.e}`)
 }
 ok((await call('POST', '/super-admin/companies', { ...body, currency: 'AED' }, T)).s === 422, 'unsupported currency 422')
 
