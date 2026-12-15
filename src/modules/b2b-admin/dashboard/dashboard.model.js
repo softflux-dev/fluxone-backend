@@ -66,22 +66,22 @@ function buildKpiBlock({ value, previous, comparisonText, sublabel, target, curr
   }
 }
 
-async function listTenantBranches(tenantId, branchId = null) {
+async function listTenantBranches(tenantId, branchIds = null) {
   const { rows } = await tenantQuery(
     tenantId,
     `
       SELECT id, name
       FROM branches
       WHERE tenant_id = $1
-        AND ($2::uuid IS NULL OR id = $2)
+        AND ($2::uuid[] IS NULL OR id = ANY($2::uuid[]))
       ORDER BY name ASC
     `,
-    [branchId || null],
+    [branchIds],
   )
   return rows
 }
 
-async function salesNet(tenantId, { from, to, branchId, ratesToPkr, targetCurrency }) {
+async function salesNet(tenantId, { from, to, branchIds, ratesToPkr, targetCurrency }) {
   const target = normalizeCurrency(targetCurrency || DEFAULT_CURRENCY)
   const rates = ratesToPkr || { [DEFAULT_CURRENCY]: 1 }
 
@@ -92,17 +92,17 @@ async function salesNet(tenantId, { from, to, branchId, ratesToPkr, targetCurren
         COALESCE(currency, 'PKR') AS currency,
         count(*)::int AS "saleCount",
         COALESCE(sum(final_amount), 0)::float8 AS revenue,
-        COALESCE(sum(final_amount - return_amount), 0)::float8 AS earning,
-        COALESCE(sum(return_amount), 0)::float8 AS "returnAmount"
+        COALESCE(sum(final_amount - CASE WHEN status = 'partial_refund' THEN return_amount ELSE 0 END), 0)::float8 AS earning,
+        COALESCE(sum(CASE WHEN status = 'partial_refund' THEN return_amount ELSE 0 END), 0)::float8 AS "returnAmount"
       FROM sales
       WHERE tenant_id = $1
         AND status IN ('completed', 'partial_refund')
         AND ($2::date IS NULL OR sold_at::date >= $2::date)
         AND ($3::date IS NULL OR sold_at::date <= $3::date)
-        AND ($4::uuid IS NULL OR branch_id = $4)
+        AND ($4::uuid[] IS NULL OR branch_id = ANY($4::uuid[]))
       GROUP BY COALESCE(currency, 'PKR')
     `,
-    [from, to, branchId],
+    [from, to, branchIds],
   )
 
   let saleCount = 0
@@ -118,7 +118,7 @@ async function salesNet(tenantId, { from, to, branchId, ratesToPkr, targetCurren
   return { saleCount, revenue, earning, returnAmount }
 }
 
-async function salesProfit(tenantId, { from, to, branchId }) {
+export async function salesProfit(tenantId, { from, to, branchIds }) {
   const { rows } = await tenantQuery(
     tenantId,
     `
@@ -138,9 +138,9 @@ async function salesProfit(tenantId, { from, to, branchId }) {
         AND si.is_exchange = false
         AND ($2::date IS NULL OR s.sold_at::date >= $2::date)
         AND ($3::date IS NULL OR s.sold_at::date <= $3::date)
-        AND ($4::uuid IS NULL OR s.branch_id = $4)
+        AND ($4::uuid[] IS NULL OR s.branch_id = ANY($4::uuid[]))
     `,
-    [from, to, branchId],
+    [from, to, branchIds],
   )
   return {
     revenue: num(rows[0]?.revenue),
@@ -154,7 +154,7 @@ function daySpanInclusive(from, to) {
   return Math.max(1, Math.round((b - a) / 86400000) + 1)
 }
 
-async function buildKpis(tenantId, { from, to, branchId }) {
+async function buildKpis(tenantId, { from, to, branchIds }) {
   const asOf = to
   const spanDays = daySpanInclusive(from, to)
   const prevTo = shiftDays(from, -1)
@@ -178,19 +178,25 @@ async function buildKpis(tenantId, { from, to, branchId }) {
     getRatesToPkr(tenantId),
   ])
   const currency = normalizeCurrency(curRows[0]?.c || DEFAULT_CURRENCY)
-  const netOpts = { branchId, ratesToPkr, targetCurrency: currency }
+  const netOpts = { branchIds, ratesToPkr, targetCurrency: currency }
+
+  const todayIso = new Date().toISOString().slice(0, 10)
+  const yesterdayIso = shiftDays(todayIso, -1)
 
   const [
     period,
     previousPeriod,
+    todaySales,
+    yesterdaySales,
     lastMonth,
     priorMonth,
     thisYear,
     prevYearYtd,
-    allTime,
   ] = await Promise.all([
     salesNet(tenantId, { from, to, ...netOpts }),
     salesNet(tenantId, { from: prevFrom, to: prevTo, ...netOpts }),
+    salesNet(tenantId, { from: todayIso, to: todayIso, ...netOpts }),
+    salesNet(tenantId, { from: yesterdayIso, to: yesterdayIso, ...netOpts }),
     salesNet(tenantId, { from: prevMonthFrom, to: lastMonthTo, ...netOpts }),
     salesNet(tenantId, {
       from: monthStart(addMonths(prevMonthFrom, -1)),
@@ -199,20 +205,19 @@ async function buildKpis(tenantId, { from, to, branchId }) {
     }),
     salesNet(tenantId, { from: ytdFrom, to: asOf, ...netOpts }),
     salesNet(tenantId, { from: prevYtdFrom, to: prevYtdTo, ...netOpts }),
-    salesNet(tenantId, { from: null, to: asOf, ...netOpts }),
   ])
 
-  const avgTicket =
-    allTime.saleCount > 0 ? Math.round(allTime.earning / allTime.saleCount) : 0
+  const periodAvgTicket =
+    period.saleCount > 0 ? Math.round(period.earning / period.saleCount) : 0
   const periodLabel = from === to ? from : `${from} → ${to}`
 
   return {
-    // Key kept for AdminKpiCards; value is selected From–To period.
+    // Today card: today only, compared with yesterday (dev notes, Main artboard).
     todayEarning: buildKpiBlock({
-      value: period.earning,
-      previous: previousPeriod.earning,
-      comparisonText: `vs. prior ${spanDays}-day window (${formatRs(previousPeriod.earning, currency)})`,
-      sublabel: periodLabel,
+      value: todaySales.earning,
+      previous: yesterdaySales.earning,
+      comparisonText: `vs yesterday (${formatRs(yesterdaySales.earning, currency)})`,
+      sublabel: todayIso,
       target: null,
       currency,
     }),
@@ -232,24 +237,23 @@ async function buildKpis(tenantId, { from, to, branchId }) {
       target: null,
       currency,
     }),
+    // Total Sale: completed transactions in the selected range (count shown on the card).
     totalSale: {
       ...buildKpiBlock({
-        value: allTime.earning,
-        previous: thisYear.earning,
-        comparisonText: branchId
-          ? 'Selected branch · all-time through range end'
-          : 'All branches · all-time through range end',
-        sublabel: `Avg ticket: ${formatRs(avgTicket, currency)}`,
+        value: period.earning,
+        previous: previousPeriod.earning,
+        comparisonText: branchIds ? 'Selected branch · selected range' : 'All branches · selected range',
+        sublabel: `Avg ticket: ${formatRs(periodAvgTicket, currency)}`,
         target: null,
         currency,
       }),
-      transactions: allTime.saleCount,
-      formattedTransactions: `${allTime.saleCount.toLocaleString('en-PK')} orders`,
+      transactions: period.saleCount,
+      formattedTransactions: `${period.saleCount.toLocaleString('en-PK')} orders`,
     },
   }
 }
 
-async function monthlyBranchSeries(tenantId, { from, to, branchId }) {
+async function monthlyBranchSeries(tenantId, { from, to, branchIds }) {
 
   const { rows } = await tenantQuery(
     tenantId,
@@ -259,18 +263,18 @@ async function monthlyBranchSeries(tenantId, { from, to, branchId }) {
         s.branch_id AS "branchId",
         b.name AS "branchName",
         COALESCE(sum(s.final_amount), 0)::float8 AS revenue,
-        COALESCE(sum(s.final_amount - s.return_amount), 0)::float8 AS earning
+        COALESCE(sum(s.final_amount - CASE WHEN s.status = 'partial_refund' THEN s.return_amount ELSE 0 END), 0)::float8 AS earning
       FROM sales s
       JOIN branches b ON b.id = s.branch_id AND b.tenant_id = s.tenant_id
       WHERE s.tenant_id = $1
         AND s.status IN ('completed', 'partial_refund')
         AND s.sold_at::date >= $2::date
         AND s.sold_at::date <= $3::date
-        AND ($4::uuid IS NULL OR s.branch_id = $4)
+        AND ($4::uuid[] IS NULL OR s.branch_id = ANY($4::uuid[]))
       GROUP BY 1, 2, 3
       ORDER BY 1, 3
     `,
-    [from, to, branchId],
+    [from, to, branchIds],
   )
 
   // Prefer COGS-based profit per month/branch when line items exist
@@ -292,10 +296,10 @@ async function monthlyBranchSeries(tenantId, { from, to, branchId }) {
         AND si.is_exchange = false
         AND s.sold_at::date >= $2::date
         AND s.sold_at::date <= $3::date
-        AND ($4::uuid IS NULL OR s.branch_id = $4)
+        AND ($4::uuid[] IS NULL OR s.branch_id = ANY($4::uuid[]))
       GROUP BY 1, 2
     `,
-    [from, to, branchId],
+    [from, to, branchIds],
   )
 
   const profitMap = new Map(
@@ -314,9 +318,9 @@ async function monthlyBranchSeries(tenantId, { from, to, branchId }) {
   }))
 }
 
-async function buildBranchProfitOverview(tenantId, { from, to, branchId, branches, currency }) {
+async function buildBranchProfitOverview(tenantId, { from, to, branches, currency, branchIds }) {
   const code = normalizeCurrency(currency || DEFAULT_CURRENCY)
-  const series = await monthlyBranchSeries(tenantId, { from, to, branchId })
+  const series = await monthlyBranchSeries(tenantId, { from, to, branchIds })
   const branchList = branches.length
     ? branches
     : [...new Map(series.map((s) => [s.branchId, { id: s.branchId, name: s.branchName }])).values()]
@@ -410,7 +414,7 @@ async function buildBranchProfitOverview(tenantId, { from, to, branchId, branche
   }
 }
 
-async function buildInventoryStatus(tenantId, { branchId, asOfDate, currency }) {
+async function buildInventoryStatus(tenantId, { branchIds, asOfDate, currency }) {
   const code = normalizeCurrency(currency || DEFAULT_CURRENCY)
   const { rows } = await tenantQuery(
     tenantId,
@@ -419,19 +423,19 @@ async function buildInventoryStatus(tenantId, { branchId, asOfDate, currency }) 
         b.id AS "branchId",
         b.name AS "branchName",
         count(p.id)::int AS "totalSkus",
-        count(*) FILTER (
+        count(p.id) FILTER (
           WHERE COALESCE(bi.quantity, 0) > p.reorder_point
         )::int AS "healthyStock",
-        count(*) FILTER (
+        count(p.id) FILTER (
           WHERE COALESCE(bi.quantity, 0) > 0
             AND COALESCE(bi.quantity, 0) <= p.reorder_point
         )::int AS "lowStock",
-        count(*) FILTER (
+        count(p.id) FILTER (
           WHERE COALESCE(bi.quantity, 0) > 0
             AND COALESCE(bi.quantity, 0) <= GREATEST(p.reorder_point * 0.25, 1)
             AND COALESCE(bi.quantity, 0) <= p.reorder_point
         )::int AS "criticalStock",
-        count(*) FILTER (
+        count(p.id) FILTER (
           WHERE COALESCE(bi.quantity, 0) <= 0
         )::int AS "outOfStock",
         COALESCE(sum(COALESCE(bi.quantity, 0)), 0)::float8 AS "totalUnits",
@@ -449,11 +453,11 @@ async function buildInventoryStatus(tenantId, { branchId, asOfDate, currency }) 
        AND bi.branch_id = b.id
        AND bi.product_id = p.id
       WHERE b.tenant_id = $1
-        AND ($2::uuid IS NULL OR b.id = $2)
+        AND ($2::uuid[] IS NULL OR b.id = ANY($2::uuid[]))
       GROUP BY b.id, b.name
       ORDER BY b.name ASC
     `,
-    [branchId || null],
+    [branchIds],
   )
 
   const branchBreakdown = rows.map((r) => {
@@ -464,7 +468,7 @@ async function buildInventoryStatus(tenantId, { branchId, asOfDate, currency }) 
     const critical = Math.min(r.criticalStock || 0, low)
     const out = r.outOfStock || 0
     const healthScore =
-      totalSkus > 0 ? round1((healthy / totalSkus) * 100) : 100
+      totalSkus > 0 ? round1((healthy / totalSkus) * 100) : null
 
     return {
       branchId: r.branchId,
@@ -497,7 +501,7 @@ async function buildInventoryStatus(tenantId, { branchId, asOfDate, currency }) 
       totalStockUnits: totalUnits,
       totalValuation: valuation,
       totalValuationFormatted: formatRs(valuation, code),
-      optimalRate: totalSkus > 0 ? round1((healthy / totalSkus) * 100) : 100,
+      optimalRate: totalSkus > 0 ? round1((healthy / totalSkus) * 100) : null,
       criticalAlerts,
     },
     branchBreakdown,
@@ -519,11 +523,11 @@ function resolveDashboardRange(filters = {}) {
 }
 
 // Full B2B Admin dashboard payload.
-// Query: from/to (YYYY-MM-DD), legacy date, branchId (uuid | omit/all)
+// Query: from/to (YYYY-MM-DD), branchId (one uuid) or branch_ids (comma list); omit = all branches.
 export async function getAdminDashboard(tenantId, filters = {}) {
   const { from, to, date } = resolveDashboardRange(filters)
   const year = Number(filters.year) || Number(to.slice(0, 4))
-  const branchId = filters.branchId || null
+  const branchIds = parseBranchIds(filters)
 
   const [{ rows: curRows }] = await Promise.all([
     tenantQuery(
@@ -534,28 +538,21 @@ export async function getAdminDashboard(tenantId, filters = {}) {
   ])
   const currency = normalizeCurrency(curRows[0]?.c || DEFAULT_CURRENCY)
 
-  // When filtering one branch, list only that branch for charts; KPIs still scoped.
   const branches = await listTenantBranches(tenantId, null)
-  const scopedBranches = branchId
-    ? branches.filter((b) => b.id === branchId)
+  const scopedBranches = branchIds
+    ? branches.filter((b) => branchIds.includes(b.id))
     : branches
 
-  if (branchId && !scopedBranches.length) {
+  if (branchIds && scopedBranches.length !== branchIds.length) {
     const err = new Error('Branch not found in this company')
     err.status = 404
     throw err
   }
 
   const [kpis, branchProfitOverview, branchInventoryStatus] = await Promise.all([
-    buildKpis(tenantId, { from, to, branchId }),
-    buildBranchProfitOverview(tenantId, {
-      from,
-      to,
-      branchId,
-      branches: scopedBranches,
-      currency,
-    }),
-    buildInventoryStatus(tenantId, { branchId, asOfDate: to, currency }),
+    buildKpis(tenantId, { from, to, branchIds }),
+    buildBranchProfitOverview(tenantId, { from, to, branches: scopedBranches, currency, branchIds }),
+    buildInventoryStatus(tenantId, { branchIds, asOfDate: to, currency }),
   ])
 
   return {
@@ -563,7 +560,8 @@ export async function getAdminDashboard(tenantId, filters = {}) {
       from,
       to,
       date,
-      branchId: branchId || 'all',
+      branchId: branchIds?.length === 1 ? branchIds[0] : 'all',
+      branchIds: branchIds ?? [],
       year,
       currency,
     },
@@ -581,4 +579,10 @@ export async function getAdminDashboard(tenantId, filters = {}) {
         'AI Business Insights Engine is planned for Phase 2 (tomorrow forecast, 7-day product velocity, causality).',
     },
   }
+}
+
+// null = every branch. One id (legacy branchId) or several (branch_ids) → array.
+function parseBranchIds(filters) {
+  const list = filters.branch_ids ?? (filters.branchId ? [filters.branchId] : null)
+  return list && list.length ? list : null
 }

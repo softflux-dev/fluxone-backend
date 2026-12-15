@@ -42,6 +42,12 @@ async function runSuite(file) {
   try {
     await waitForPort(54329)
     let r = spawnSync(process.execPath, ['pglite/migrate.mjs'], { cwd: here, env: baseEnv, encoding: 'utf8' })
+    let seed = ''
+    if (file.startsWith('06-')) { // seeded before the API starts: PGlite takes one client at a time
+      const sd = spawnSync(process.execPath, [path.join(here, 'pglite/seed-admin-dashboard.mjs')], { cwd: root, encoding: 'utf8', env: baseEnv })
+      if (sd.status) throw new Error(sd.stderr)
+      seed = sd.stdout.trim().split('\n').pop()
+    }
     if (r.status) throw new Error(r.stdout + r.stderr)
     r = spawnSync(process.execPath, ['--import', pathToFileURL(path.join(here, 'pglite/single-connection.mjs')).href, 'database/seeds/superAdmin.seed.js'], {
       cwd: root, encoding: 'utf8', env: { ...baseEnv, SUPER_ADMIN_EMAIL: 'owner@fluxone.test', SUPER_ADMIN_PASSWORD: 'Sup3rAdmin!pass', SUPER_ADMIN_NAME: 'Platform Owner' } })
@@ -49,8 +55,8 @@ async function runSuite(file) {
     const api = spawn(process.execPath, ['--import', pathToFileURL(path.join(here, 'pglite/single-connection.mjs')).href, 'index.js'], { cwd: root, env: baseEnv, stdio: ['ignore', out('api.log'), out('api.log')] })
     try {
       if (!(await waitFor(`http://127.0.0.1:${API_PORT}/api/health`))) throw new Error('API did not start: ' + fs.readFileSync(apiLog, 'utf8').slice(-600))
-      const res = spawnSync(process.execPath, [file], { cwd: here, encoding: 'utf8', timeout: 180000, env: { ...baseEnv, APILOG: apiLog, API_URL: `http://127.0.0.1:${API_PORT}/api`, SUITE: file.replace(/^\d+-|\.mjs$/g, ''), RESULT_FILE: path.join(here, `result-${file}.json`) } })
-      process.stdout.write(res.stdout || '')
+      const res = spawnSync(process.execPath, [file], { cwd: here, encoding: 'utf8', timeout: 180000, env: { ...baseEnv, APILOG: apiLog, API_URL: `http://127.0.0.1:${API_PORT}/api`, SUITE: file.replace(/^\d+-|\.mjs$/g, ''), RESULT_FILE: path.join(here, `result-${file}.json`), SEED: seed } })
+      process.stdout.write((res.stdout || '') + (res.stderr || ''))
       return res.status === 0
     } finally { stop(api) }
   } finally { stop(pgp); await sleep(800) }
