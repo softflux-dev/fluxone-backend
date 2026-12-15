@@ -287,10 +287,11 @@ export async function setBlocked(req, res, blocked) {
       await m.logAudit(run, id, blocked ? 'Account Blocked' : 'Account Unblocked', 'super_admin', blocked ? reason || 'Every user of this company lost access.' : 'Access restored for every user.')
       return m.getCompany(id, run)
     })
-    // Every role of the company (Company Admin, Branch Admins, staff…) is signed out at once.
-    if (blocked) await revokeAllForTenant(id)
+    // Sessions were already revoked inside the transaction above (every role of the company).
     broadcastTenantBlock(id, blocked)
-    return success(res, await m.getCompany(id))
+    const current = await m.getCompany(id)
+    inFlight(sendCompanyAccessEmail({ toEmail: current.admin.email, recipientName: current.admin.name, companyName: current.name, blocked }))
+    return success(res, current)
   } catch (err) {
     return failFromError(res, err, 'Could not update the company status')
   }
