@@ -6,10 +6,22 @@ import { assertIdentityAvailable } from '../../utils/identity.util.js'
 import * as m from './superAdmin.model.js'
 import * as r from './requests.model.js'
 import { pushCounts } from './requests.controller.js'
+import { sendNewChangeRequestEmail } from '../../mail/mail.service.js'
 
 const httpError = (status, message) => Object.assign(new Error(message), { status })
 const LABEL = { name: 'Name', email: 'Email', phone: 'Phone Number', designation: 'Designation', image: 'Profile Image' }
 const CURRENT = { name: 'full_name', email: 'email', phone: 'phone', designation: 'designation', image: 'image_url' }
+
+// Tell every active Super Admin by email (the badge in the portal covers people who are signed in).
+function notifySuperAdmins(request) {
+  const base = (process.env.SUPER_ADMIN_PORTAL_URL || '').trim().replace(/\/$/, '')
+  query(`SELECT email FROM super_admins WHERE is_active`)
+    .then(({ rows }) => rows.length && sendNewChangeRequestEmail({
+      toEmails: rows.map((x) => x.email), companyName: request.companyName, adminName: request.adminName, requestRef: request.ref,
+      fields: Object.keys(request.fields).map((k) => LABEL[k]), link: base ? `${base}/requests` : '',
+    }))
+    .catch((e) => console.error('[requests] super admin email failed:', e?.message))
+}
 
 export async function submit(req, res) {
   const { fields } = req.validated.body
@@ -32,7 +44,9 @@ export async function submit(req, res) {
       return ins.rows[0].id
     })
     pushCounts()
-    return success(res, await r.getRequest(id), 201)
+    const created = await r.getRequest(id)
+    notifySuperAdmins(created)
+    return success(res, created, 201)
   } catch (err) {
     return failFromError(res, err, 'Could not submit the request')
   }

@@ -11,7 +11,7 @@ import {
 import { clearLoginFailures, isLoginLocked, recordLoginFailure } from '../../services/authLockout.service.js'
 import { revokeAllForTenant, revokeAllForUser } from '../auth/auth_sessions.model.js'
 import {
-  sendAdminDetailsUpdatedEmail, sendAdminEmailChangedEmails, sendSetPasswordEmail, sendSuperAdminOtpEmail,
+  sendAdminDetailsUpdatedEmail, sendAdminEmailChangedEmails, sendCompanyAccessEmail, sendSetPasswordEmail, sendSuperAdminOtpEmail,
 } from '../../mail/mail.service.js'
 import * as m from './superAdmin.model.js'
 import { broadcastTenantBlock } from '../sync/syncHub.js'
@@ -287,12 +287,10 @@ export async function setBlocked(req, res, blocked) {
       await m.logAudit(run, id, blocked ? 'Account Blocked' : 'Account Unblocked', 'super_admin', blocked ? reason || 'Every user of this company lost access.' : 'Access restored for every user.')
       return m.getCompany(id, run)
     })
-    try {
-      broadcastTenantBlock(id, blocked)
-    } catch (error) {
-      console.error('[super-admin] Tenant block broadcast failed:', error.message)
-    }
-    return success(res, company)
+    // Every role of the company (Company Admin, Branch Admins, staff…) is signed out at once.
+    if (blocked) await revokeAllForTenant(id)
+    broadcastTenantBlock(id, blocked)
+    return success(res, await m.getCompany(id))
   } catch (err) {
     return failFromError(res, err, 'Could not update the company status')
   }

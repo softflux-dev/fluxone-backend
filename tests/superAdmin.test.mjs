@@ -2,7 +2,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createCompanySchema, changePasswordSchema, listCompaniesSchema } from '../src/modules/super-admin/superAdmin.validator.js'
-import { buildSetPasswordEmail, buildAdminEmailChangedEmail } from '../src/mail/templates/superAdmin.email.js'
+import { buildSetPasswordEmail, buildAdminEmailChangedEmail, buildAdminDetailsUpdatedEmail, buildChangeRejectedEmail, buildCompanyAccessEmail, buildNewChangeRequestEmail } from '../src/mail/templates/superAdmin.email.js'
 
 const valid = {
   name: ' Acme  Traders ', industry: 'Retail', currency: 'PKR', country: 'Pakistan', state: 'Punjab',
@@ -69,12 +69,43 @@ test('set-password email: link, 72h and escaping; never a password', () => {
   assert.doesNotMatch(m.text, /temporary password/i)
 })
 
-test('email-changed notice goes to both audiences with different wording', () => {
-  const base = { recipientName: 'A', companyName: 'Acme', oldEmail: 'old@x.com', newEmail: 'new@x.com' }
+test('email-changed notice: SRS subjects, old address cannot log in, new address was signed out', () => {
+  const base = { recipientName: 'Ayesha', companyName: 'Acme', oldEmail: 'old@x.com', newEmail: 'new@x.com', requestRef: 'REQ-ABC123' }
   const old = buildAdminEmailChangedEmail({ ...base, audience: 'old' })
   const now = buildAdminEmailChangedEmail({ ...base, audience: 'new' })
-  assert.notEqual(old.subject, now.subject)
-  assert.ok(old.text.includes('old@x.com') && old.text.includes('new@x.com') && /signed out/i.test(now.text))
+  assert.equal(old.subject, 'Your Account Email Has Been Changed')
+  assert.equal(now.subject, 'Your Flux One Login Email Has Been Updated')
+  assert.ok(old.text.includes('REQ-ABC123') && /can no longer be used to log in/i.test(old.text) && /contact support/i.test(old.text))
+  assert.ok(now.text.includes('REQ-ABC123') && /logged out of all devices/i.test(now.text))
+})
+
+test('approval email (no email change) names the request and the fields', () => {
+  const m = buildAdminDetailsUpdatedEmail({ recipientName: 'Ayesha', companyName: 'Acme', changed: ['Name', 'Phone Number'], requestRef: 'REQ-ABC123' })
+  assert.equal(m.subject, 'Your Change Request Has Been Approved')
+  assert.ok(m.text.includes('REQ-ABC123') && m.text.includes('Name, Phone Number') && /contact support immediately/i.test(m.text))
+  assert.equal(buildAdminDetailsUpdatedEmail({ recipientName: 'A', companyName: 'Acme', changed: ['Name'] }).subject, 'Your Flux One Account Details Were Updated')
+})
+
+test('rejection email carries the request ID and the Super Admin reason, and escapes it', () => {
+  const m = buildChangeRejectedEmail({ recipientName: 'Ayesha', companyName: 'Acme', requestRef: 'REQ-ABC123', reason: 'Not <b>verified</b>' })
+  assert.equal(m.subject, 'Your Change Request Was Not Approved')
+  assert.ok(m.text.includes('REQ-ABC123') && m.text.includes('Reason: Not <b>verified</b>') && /have not been changed/i.test(m.text))
+  assert.ok(!m.html.includes('<b>verified</b>') && m.html.includes('&lt;b&gt;'))
+})
+
+test('block / unblock emails use the SRS messages', () => {
+  const blocked = buildCompanyAccessEmail({ recipientName: 'Ayesha', companyName: 'Acme', blocked: true })
+  const open = buildCompanyAccessEmail({ recipientName: 'Ayesha', companyName: 'Acme', blocked: false })
+  assert.equal(blocked.subject, 'Your Flux One Account Has Been Suspended')
+  assert.ok(blocked.text.includes('Your Flux One account has been suspended. Please contact support.'))
+  assert.equal(open.subject, 'Your Flux One Account Has Been Restored')
+  assert.ok(open.text.includes('Your Flux One account has been restored. You can now log in.'))
+})
+
+test('new change request email tells the Super Admin who asked for what', () => {
+  const m = buildNewChangeRequestEmail({ companyName: 'Acme', adminName: 'Ayesha', requestRef: 'REQ-ABC123', fields: ['Name', 'Email'], link: 'https://portal.example/requests' })
+  assert.equal(m.subject, 'New change request from Acme')
+  assert.ok(m.text.includes('REQ-ABC123') && m.text.includes('Name, Email') && m.text.includes('https://portal.example/requests'))
 })
 
 test('http: protected routes need a token; bad input is rejected before the database', async () => {

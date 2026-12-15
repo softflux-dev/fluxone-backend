@@ -1,7 +1,21 @@
 // Plain-English names for the terse test labels, used only in RESULTS.md so QA can read them.
 export const NAMES = {
+<<<<<<< HEAD
   'name case/space: 409 A company with this name already exists.': 'Same company name with different capitals/spaces gets a clear duplicate-name message',
   'email case: 409 An account with this email already exists.': 'Same admin email in capitals gets a clear duplicate-email message',
+=======
+  'block emails the Company Admin': 'Blocking a company emails its Company Admin (suspended)',
+  'unblock emails the Company Admin': 'Unblocking a company emails its Company Admin (restored)',
+  'request has a REQ- ID': 'A change request gets a REQ- ID',
+  'Super Admin is emailed about the new request': 'The Super Admin is emailed when a Company Admin submits a request',
+  'approval emails the Company Admin': 'Approving a request emails the Company Admin',
+  'approval shows in the Company Admin bell with the request ID': 'Approval appears in the Company Admin in-app notifications',
+  'rejection emails the Company Admin': 'Rejecting a request emails the Company Admin with the reason',
+  'rejection shows in the bell with the reason': 'Rejection appears in the in-app notifications with the reason',
+  'bell unread count includes both': 'The unread count includes both notices',
+  'name case/space: 409 A company with this name or email already exists. Review before continuing.': 'Same company name with different capitals/spaces gets one generic duplicate message',
+  'email case: 409 A company with this name or email already exists. Review before continuing.': 'Same admin email in capitals gets the same generic duplicate message',
+>>>>>>> origin/development
   'bad password 401': 'Wrong password is refused',
   'login ok (case-insensitive email)': 'Sign-in works and ignores capital letters in the email',
   'me': 'Signed-in Super Admin can load their own profile',

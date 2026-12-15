@@ -1,7 +1,7 @@
 import { query } from '../../config/db.js'
 
 const SELECT = `
-  SELECT r.id, r.status, r.fields, r.email_verified AS "emailVerified", r.reject_reason AS "rejectReason",
+  SELECT r.id, 'REQ-' || upper(left(r.id::text, 6)) AS ref, r.user_id AS "userId", r.status, r.fields, r.email_verified AS "emailVerified", r.reject_reason AS "rejectReason",
          r.created_at AS "submittedAt", r.decided_at AS "decidedAt",
          t.id AS "companyId", t.name AS "companyName", u.full_name AS "adminName", u.email AS "adminEmail"
     FROM profile_change_requests r
