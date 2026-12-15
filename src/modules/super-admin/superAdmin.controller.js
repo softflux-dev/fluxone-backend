@@ -274,18 +274,22 @@ export async function setBlocked(req, res, blocked) {
   const { id } = req.validated.params
   const reason = blocked ? req.validated.body?.reason || '' : ''
   try {
-    await withTransaction(async (client) => {
+    const company = await withTransaction(async (client) => {
       const run = (sql, params) => client.query(sql, params)
       const { rows } = await run(`SELECT status FROM tenants WHERE id = $1 FOR UPDATE`, [id])
       if (!rows[0]) throw httpError(404, 'Company not found')
       if ((rows[0].status === 'blocked') === blocked) throw httpError(409, blocked ? 'This company is already blocked' : 'This company is not blocked')
       await run(`UPDATE tenants SET status=$2, blocked_reason=NULLIF($3,''), blocked_at=CASE WHEN $4::boolean THEN now() END WHERE id=$1`, [id, blocked ? 'blocked' : 'active', reason, blocked])
+      if (blocked) await revokeAllForTenant(id, run)
       await m.logAudit(run, id, blocked ? 'Account Blocked' : 'Account Unblocked', 'super_admin', blocked ? reason || 'Every user of this company lost access.' : 'Access restored for every user.')
+      return m.getCompany(id, run)
     })
-    // Every role of the company (Company Admin, Branch Admins, staff…) is signed out at once.
-    if (blocked) await revokeAllForTenant(id)
-    broadcastTenantBlock(id, blocked)
-    return success(res, await m.getCompany(id))
+    try {
+      broadcastTenantBlock(id, blocked)
+    } catch (error) {
+      console.error('[super-admin] Tenant block broadcast failed:', error.message)
+    }
+    return success(res, company)
   } catch (err) {
     return failFromError(res, err, 'Could not update the company status')
   }

@@ -22,6 +22,7 @@ export const ROLE_IDS = {
 
 // Password hashing work factor (bcrypt rounds)
 export const BCRYPT_COST = 12
+export const TENANT_BLOCKED_MESSAGE = 'Your company has been blocked. All access has been suspended.'
 
 export const PRODUCT_TYPES = {
   SINGLE: 'single',

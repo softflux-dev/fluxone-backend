@@ -29,7 +29,7 @@ import {
   secondsUntil,
 } from '../../utils/sessionToken.util.js'
 import { listBranchesForLookup } from '../inventory-manager/lookups/lookup.model.js'
-import { ROLES, BCRYPT_COST } from '../../config/constants.js'
+import { ROLES, BCRYPT_COST, TENANT_BLOCKED_MESSAGE } from '../../config/constants.js'
 import { fail, failFromError, success } from '../../utils/response.util.js'
 import { normalizeImageUrl, resolveUploadUrl } from '../../utils/uploadUrl.util.js'
 import {
@@ -108,7 +108,7 @@ async function issueSession(user, req) {
   const { expiresAt, absoluteExpiresAt } = buildSessionExpiryDates()
   const meta = requestMeta(req)
 
-  await createSession({
+  const created = await createSession({
     id: sessionId,
     userId: user.id,
     tenantId: user.tenantId,
@@ -119,6 +119,7 @@ async function issueSession(user, req) {
     ipAddress: meta.ipAddress,
     deviceLabel: meta.deviceLabel,
   })
+  if (!created) return null
 
   return {
     sessionId,
@@ -151,6 +152,9 @@ export async function login(req, res) {
     for (const candidate of inactiveCandidates) {
       const ok = await bcrypt.compare(password, candidate.passwordHash)
       if (!ok) continue
+      if (candidate.tenantStatus === 'blocked') {
+        return fail(res, TENANT_BLOCKED_MESSAGE, 403, { code: 'TENANT_BLOCKED' })
+      }
       if (candidate.branchId && candidate.branchStatus === 'blocked') {
         await recordLoginFailure(loginId, ip)
         return fail(
@@ -197,7 +201,7 @@ export async function login(req, res) {
 
   const user = matched[0]
   if (user.tenantStatus === 'blocked') {
-    return fail(res, 'This company has been blocked. Contact support.', 403, { code: 'TENANT_BLOCKED' })
+    return fail(res, TENANT_BLOCKED_MESSAGE, 403, { code: 'TENANT_BLOCKED' })
   }
   if (user.branchId && user.branchStatus === 'blocked') {
     return fail(
@@ -211,6 +215,7 @@ export async function login(req, res) {
   await clearLoginFailures(loginId, ip)
 
   const session = await issueSession(user, req)
+  if (!session) return fail(res, TENANT_BLOCKED_MESSAGE, 403, { code: 'TENANT_BLOCKED' })
   const payload = authPayload(user, session)
   payload.branches = await branchesForUser(user)
   return success(res, payload)
