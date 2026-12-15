@@ -155,15 +155,15 @@ export async function companyHistory(req, res) {
   return success(res, await m.listHistory(req.validated.params.id))
 }
 
-async function assertUnique(run, { name, adminEmail, exceptTenantId = null, exceptUserId = null }) {
-  if (name != null && (await m.nameExists(run, name, exceptTenantId))) throw httpError(409, DUPLICATE_MESSAGE)
+async function assertUnique(run, { name, adminEmail, exceptTenantId = null, exceptUserId = null, emailConflictMessage = DUPLICATE_MESSAGE }) {
   if (adminEmail) {
     try {
       await assertIdentityAvailable(run, { loginId: adminEmail, excludeUserId: exceptUserId })
     } catch (e) {
-      throw e.status === 409 ? httpError(409, DUPLICATE_MESSAGE) : e
+      throw e.status === 409 ? httpError(409, emailConflictMessage) : e
     }
   }
+  if (name != null && (await m.nameExists(run, name, exceptTenantId))) throw httpError(409, DUPLICATE_MESSAGE)
 }
 
 export async function createCompany(req, res) {
@@ -174,7 +174,9 @@ export async function createCompany(req, res) {
       const run = (sql, params) => client.query(sql, params)
       // One writer at a time so two simultaneous requests cannot both pass the duplicate check.
       await run(`SELECT pg_advisory_xact_lock(hashtext('super-admin:company-identity'))`)
-      await assertUnique(run, { name: b.name, adminEmail: b.adminEmail })
+      await assertUnique(run, {
+        name: b.name, adminEmail: b.adminEmail, emailConflictMessage: 'An account with this email already exists.',
+      })
 
       const { rows: [t] } = await run(
         `INSERT INTO tenants (name, slug, industry, description, country, state, city, address, default_currency, currency_locked, status)
