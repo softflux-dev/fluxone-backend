@@ -8,6 +8,7 @@ import {
   hashToken,
 } from '../utils/sessionToken.util.js'
 import { error } from '../utils/response.util.js'
+import { TENANT_BLOCKED_MESSAGE } from '../config/constants.js'
 
 export async function authMiddleware(req, res, next) {
   try {
@@ -27,7 +28,7 @@ export async function authMiddleware(req, res, next) {
 
     // Checked before revocation: blocking a company revokes its sessions, and a POS that was offline must still learn why.
     if (session.tenantStatus === 'blocked') {
-      return error(res, 'This company has been blocked. Contact support.', 403, { code: 'TENANT_BLOCKED' })
+      return error(res, TENANT_BLOCKED_MESSAGE, 403, { code: 'TENANT_BLOCKED' })
     }
 
     if (session.revokedAt) {
@@ -67,7 +68,6 @@ export async function authMiddleware(req, res, next) {
     // Throttled:  per session one UPDATE per minute instead of one per request.
     const lastSeen = session.lastSeenAt ? new Date(session.lastSeenAt).getTime() : 0
     if (now - lastSeen > 60_000) {
-      session.lastSeenAt = new Date(now)
       touchSession(session.id, {
         expiresAt: computeSlidingExpiresAt(session),
         lastSeenAt: new Date(now),

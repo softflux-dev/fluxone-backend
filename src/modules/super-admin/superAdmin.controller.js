@@ -19,11 +19,13 @@ import { broadcastTenantBlock } from '../sync/syncHub.js'
 export const INVITE_TTL_HOURS = 72
 const OTP_TTL_MINUTES = 10
 const OTP_MAX_ATTEMPTS = 5
-// PM decision: never reveal whether the name or the email clashed.
+// Company updates use a shared message so they do not reveal which identity field clashed.
 const DUPLICATE_MESSAGE = 'A company with this name or email already exists. Review before continuing.'
+const COMPANY_NAME_EXISTS_MESSAGE = 'A company with this name already exists.'
 const LINK_EXPIRED = 'This link has expired or was already used. Ask your administrator to resend it.'
 
 const httpError = (status, message) => Object.assign(new Error(message), { status })
+const companyNameExistsError = () => Object.assign(httpError(409, COMPANY_NAME_EXISTS_MESSAGE), { apiCode: 'COMPANY_NAME_EXISTS' })
 const norm = (s) => String(s || '').trim().toLowerCase()
 const normSpaces = (s) => String(s || '').trim().replace(/\s+/g, ' ').toLowerCase()
 const inFlight = (p) => p.catch((e) => console.error('[super-admin] background task failed:', e?.message))
@@ -155,15 +157,15 @@ export async function companyHistory(req, res) {
   return success(res, await m.listHistory(req.validated.params.id))
 }
 
-async function assertUnique(run, { name, adminEmail, exceptTenantId = null, exceptUserId = null }) {
-  if (name != null && (await m.nameExists(run, name, exceptTenantId))) throw httpError(409, DUPLICATE_MESSAGE)
+async function assertUnique(run, { name, adminEmail, exceptTenantId = null, exceptUserId = null, emailConflictMessage = DUPLICATE_MESSAGE }) {
   if (adminEmail) {
     try {
       await assertIdentityAvailable(run, { loginId: adminEmail, excludeUserId: exceptUserId })
     } catch (e) {
-      throw e.status === 409 ? httpError(409, DUPLICATE_MESSAGE) : e
+      throw e.status === 409 ? httpError(409, emailConflictMessage) : e
     }
   }
+  if (name != null && (await m.nameExists(run, name, exceptTenantId))) throw companyNameExistsError()
 }
 
 export async function createCompany(req, res) {
@@ -174,7 +176,9 @@ export async function createCompany(req, res) {
       const run = (sql, params) => client.query(sql, params)
       // One writer at a time so two simultaneous requests cannot both pass the duplicate check.
       await run(`SELECT pg_advisory_xact_lock(hashtext('super-admin:company-identity'))`)
-      await assertUnique(run, { name: b.name, adminEmail: b.adminEmail })
+      await assertUnique(run, {
+        name: b.name, adminEmail: b.adminEmail, emailConflictMessage: 'An account with this email already exists.',
+      })
 
       const { rows: [t] } = await run(
         `INSERT INTO tenants (name, slug, industry, description, country, state, city, address, default_currency, currency_locked, status)
@@ -195,6 +199,7 @@ export async function createCompany(req, res) {
     inFlight(sendSetPasswordEmail({ toEmail: b.adminEmail, recipientName: b.adminName, companyName: company.name, link: inviteLink(token), expiresInHours: INVITE_TTL_HOURS }))
     return success(res, company, 201)
   } catch (err) {
+    if (err?.apiCode === 'COMPANY_NAME_EXISTS') return fail(res, err.message, err.status, { code: err.apiCode })
     return failFromError(res, err, 'Could not create the company')
   }
 }
@@ -272,20 +277,20 @@ export async function setBlocked(req, res, blocked) {
   const { id } = req.validated.params
   const reason = blocked ? req.validated.body?.reason || '' : ''
   try {
-    await withTransaction(async (client) => {
+    const company = await withTransaction(async (client) => {
       const run = (sql, params) => client.query(sql, params)
       const { rows } = await run(`SELECT status FROM tenants WHERE id = $1 FOR UPDATE`, [id])
       if (!rows[0]) throw httpError(404, 'Company not found')
       if ((rows[0].status === 'blocked') === blocked) throw httpError(409, blocked ? 'This company is already blocked' : 'This company is not blocked')
       await run(`UPDATE tenants SET status=$2, blocked_reason=NULLIF($3,''), blocked_at=CASE WHEN $4::boolean THEN now() END WHERE id=$1`, [id, blocked ? 'blocked' : 'active', reason, blocked])
+      if (blocked) await revokeAllForTenant(id, run)
       await m.logAudit(run, id, blocked ? 'Account Blocked' : 'Account Unblocked', 'super_admin', blocked ? reason || 'Every user of this company lost access.' : 'Access restored for every user.')
+      return m.getCompany(id, run)
     })
     // Every role of the company (Company Admin, Branch Admins, staff…) is signed out at once.
     if (blocked) await revokeAllForTenant(id)
     broadcastTenantBlock(id, blocked)
-    const company = await m.getCompany(id)
-    inFlight(sendCompanyAccessEmail({ toEmail: company.admin.email, recipientName: company.admin.name, companyName: company.name, blocked }))
-    return success(res, company)
+    return success(res, await m.getCompany(id))
   } catch (err) {
     return failFromError(res, err, 'Could not update the company status')
   }

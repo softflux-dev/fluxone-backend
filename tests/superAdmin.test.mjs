@@ -5,7 +5,7 @@ import { createCompanySchema, changePasswordSchema, listCompaniesSchema } from '
 import { buildSetPasswordEmail, buildAdminEmailChangedEmail, buildAdminDetailsUpdatedEmail, buildChangeRejectedEmail, buildCompanyAccessEmail, buildNewChangeRequestEmail } from '../src/mail/templates/superAdmin.email.js'
 
 const valid = {
-  name: ' Acme  Traders ', industry: 'Retail', currency: 'PKR', country: 'Pakistan',
+  name: ' Acme  Traders ', industry: 'Retail', currency: 'PKR', country: 'Pakistan', state: 'Punjab',
   adminName: 'Ayesha Khan', adminEmail: 'ayesha@acme.example', adminPhone: '+923001234567',
 }
 
@@ -13,13 +13,40 @@ test('create company: accepts a valid body and trims', () => {
   const r = createCompanySchema.safeParse({ body: valid, query: {}, params: {} })
   assert.ok(r.success)
   assert.equal(r.data.body.name, 'Acme  Traders')
-  assert.equal(r.data.body.state, '')
+  assert.equal(r.data.body.state, 'Punjab')
 })
 
 test('create company: rejects unsupported currency, bad phone and missing fields', () => {
   for (const patch of [{ currency: 'AED' }, { adminPhone: '0300' }, { adminEmail: 'nope' }, { name: '   ' }, { industry: '' }]) {
     assert.equal(createCompanySchema.safeParse({ body: { ...valid, ...patch }, query: {}, params: {} }).success, false, JSON.stringify(patch))
   }
+})
+
+test('create company: enforces English text, names, selections and country-code lengths', () => {
+  const cases = [
+    ['name', 'A1!', 'Company name must include at least 3 letters.'],
+    ['adminName', '12345', 'Must include letters.'],
+    ['adminName', 'Jane 123', 'Use only letters, spaces, hyphens, apostrophes, and periods.'],
+    ['adminName', 'محمد', 'Only English characters are allowed.'],
+    ['adminDesignation', '经理', 'Only English characters are allowed.'],
+    ['address', 'لاہور', 'Only English characters are allowed.'],
+    ['city', '北京', 'Only English characters are allowed.'],
+    ['description', 'x'.repeat(301), 'Description is too long.'],
+    ['industry', 'Unknown', 'Choose an industry.'],
+    ['country', 'Unknown', 'Choose a country.'],
+    ['state', '', 'Choose a state or province for the selected country.'],
+    ['state', 'California', 'Choose a state or province for the selected country.'],
+    ['adminPhone', '+44301234567', 'Enter 10 digits after +44.'],
+    ['adminPhone', '+92300123-567', 'Enter only digits after a valid country code.'],
+    ['adminPhone', '+92300123x567', 'Enter only digits after a valid country code.'],
+  ]
+  for (const [field, value, message] of cases) {
+    const result = createCompanySchema.safeParse({ body: { ...valid, [field]: value }, query: {}, params: {} })
+    assert.equal(result.error?.issues[0]?.message, message, field)
+  }
+
+  const body = { ...valid, name: "A&B Co. 42", adminName: "A. O'Neill-Smith", adminPhone: '+447911123456' }
+  assert.equal(createCompanySchema.safeParse({ body, query: {}, params: {} }).success, true)
 })
 
 test('change password: new must differ from current and be 8+ chars', () => {

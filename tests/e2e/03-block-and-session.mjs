@@ -13,7 +13,7 @@ group('Blocking a company stops every user and the POS')
 ok((await call('GET', '/auth/me', null, AT)).s === 200, 'Company Admin session works before the block')
 ok((await call('POST', `/super-admin/companies/${C.d.id}/block`, { reason: 'Payment dispute' }, T)).s === 200, 'Super Admin blocks the company')
 const me = await call('GET', '/auth/me', null, AT)
-ok(me.s === 403 && me.j.code === 'TENANT_BLOCKED', 'Old session now answers 403 TENANT_BLOCKED (so an offline POS learns why on reconnect)')
+ok(me.s === 403 && me.j.code === 'TENANT_BLOCKED' && me.e === 'Your company has been blocked. All access has been suspended.', 'Old session answers 403 TENANT_BLOCKED with the block message')
 const st = await fetch(API + '/sync/stream', { headers: { authorization: `Bearer ${AT}` } })
 ok(st.status === 403 && (await st.json()).code === 'TENANT_BLOCKED', 'POS sync stream reconnect answers 403 TENANT_BLOCKED')
 const blockedLogin = await login()
@@ -22,7 +22,6 @@ ok((await call('POST', `/super-admin/companies/${C.d.id}/block`, { reason: 'agai
 
 group('Unblocking restores access')
 ok((await call('POST', `/super-admin/companies/${C.d.id}/unblock`, null, T)).s === 200, 'Super Admin unblocks the company')
-await sleep(10500) // the API caches session lookups for 10 seconds
 ok((await call('GET', '/auth/me', null, AT)).s === 401, 'Old session stays dead after unblock (user signs in again)')
 ok((await login()).s === 200, 'Company Admin signs in again after unblock')
 const co = await call('GET', `/super-admin/companies/${C.d.id}/history`, null, T)
