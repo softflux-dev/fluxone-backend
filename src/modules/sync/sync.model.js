@@ -1508,6 +1508,7 @@ async function fetchTenantBranchMeta(tenantId, branchId) {
         t.id AS "tenantId",
         t.name AS "tenantName",
         t.slug AS "tenantSlug",
+        t.company_prefix AS "companyPrefix",
         t.contact_numbers AS "contactNumbers",
         t.business_address AS "businessAddress",
         t.logo_url AS "logoUrl",
@@ -1571,6 +1572,7 @@ function buildCompanyPayload(meta, slipPolicies = []) {
 
   return {
     name: meta.tenantName,
+    companyPrefix: meta.companyPrefix,
     contactPhone: meta.contactNumbers || null,
     phone: meta.contactNumbers || null,
     address: meta.businessAddress || null,
