@@ -3,7 +3,9 @@ import {
   getLeaveById,
   decideLeave,
 } from '../../branch-manager/leaves/leaves.model.js'
+import { findAuthUserById } from '../../auth/auth.model.js'
 import { notifyBmOfLeaveDecision } from '../../notifications/notifications.service.js'
+import { sendLeaveRejectedEmail } from '../../../mail/mail.service.js'
 import { normalizeImageUrl } from '../../../utils/uploadUrl.util.js'
 import { matchesDisplayRef, normalizeSearchQuery } from '../../../utils/displayRef.util.js'
 import { success, fail, failFromError } from '../../../utils/response.util.js'
@@ -53,7 +55,7 @@ export async function decideManagerLeave(req, res) {
       return fail(res, 'Leave request could not be updated', 409)
     }
 
-    // In-app notify BM (non-blocking) — email path removed; notifications.service owns this
+    // Notify the requesting Branch Manager in-app for either decision.
     try {
       await notifyBmOfLeaveDecision(req.tenantId, updated, {
         status,
@@ -62,6 +64,21 @@ export async function decideManagerLeave(req, res) {
       })
     } catch (notifyErr) {
       console.error('[admin/leaves] Failed to notify BM:', notifyErr?.message || notifyErr)
+    }
+
+    if (status === 'rejected' && updated.requestedBy) {
+      try {
+        const requester = await findAuthUserById(updated.requestedBy, req.tenantId)
+        if (requester?.email) {
+          await sendLeaveRejectedEmail({
+            toEmail: requester.email,
+            leaveRef: existing.display_id,
+            decisionReason: updated.decisionReason,
+          })
+        }
+      } catch (mailErr) {
+        console.error('[admin/leaves] Failed to send rejection email:', mailErr?.message || mailErr)
+      }
     }
 
     return success(res, {
