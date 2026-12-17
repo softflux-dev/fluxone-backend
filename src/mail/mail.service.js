@@ -132,6 +132,16 @@ export async function sendPasswordResetOtpEmail(payload) {
   return sendMail({ to: payload.toEmail, subject, text, html })
 }
 
+export async function sendLeaveRejectedEmail({ toEmail, leaveRef, decisionReason }) {
+  const request = leaveRef ? `Your leave request ${leaveRef}` : 'Your leave request'
+  const reason = decisionReason ? `\n\nReason: ${decisionReason}` : ''
+  return sendMail({
+    to: toEmail,
+    subject: 'Leave request rejected',
+    text: `${request} was rejected by an admin.${reason}`,
+  })
+}
+
 // Email-change notices (no secrets in payload). Delivery failure never throws — update already committed.
 export async function sendEmailUpdatedEmail(payload) {
   const { subject, text, html } = buildEmailUpdatedEmail(payload)

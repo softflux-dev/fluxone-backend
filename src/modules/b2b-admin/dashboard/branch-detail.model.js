@@ -310,6 +310,12 @@ async function pendingLeaves(tenantId, branchId) {
   return {
     items: latest.slice(0, PENDING_LIST_LIMIT).map((row) => ({
       id: row.id,
+      display_id: row.display_id,
+      status: row.status,
+      employee: row.employee,
+      createdAt: row.createdAt,
+      branchName: row.branchName,
+      branchLocation: row.branchLocation,
       managerName: row.managerName,
       managerImageUrl: row.managerImageUrl,
       startDate: toDateOnly(row.startDate),

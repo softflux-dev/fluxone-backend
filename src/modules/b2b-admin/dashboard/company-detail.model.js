@@ -132,8 +132,12 @@ async function pendingLeaves(tenantId, branchIds) {
   const items = scoped
     .map((r) => ({
       id: r.id,
+      display_id: r.display_id,
+      status: r.status,
+      employee: r.employee,
       createdAt: r.createdAt,
       branchName: r.branchName,
+      branchLocation: r.branchLocation,
       managerName: r.managerName,
       managerImageUrl: r.managerImageUrl,
       startDate: toDateOnly(r.startDate),
