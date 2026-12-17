@@ -58,6 +58,7 @@ async function insertOrderEvent(client, tenantId, { purchaseOrderId, eventType, 
     `
       SELECT
         order_number AS "orderNumber",
+        display_id AS "displayId",
         branch_id AS "branchId"
       FROM purchase_orders
       WHERE tenant_id = $1 AND id = $2
@@ -68,7 +69,7 @@ async function insertOrderEvent(client, tenantId, { purchaseOrderId, eventType, 
   const order = orderRows[0]
   if (!order?.branchId) return
 
-  const orderRef = order.orderNumber || purchaseOrderId
+  const orderRef = order.displayId || order.orderNumber || purchaseOrderId
   let action = 'order_edit'
   let actionText = `Updated order ${orderRef}.`
   // Snapshot status after this event — powers Admin Logs Order Status filter (§3.2)
@@ -347,6 +348,7 @@ export async function listPurchaseOrders(
       SELECT
         po.id,
         po.order_number AS "orderNumber",
+        po.display_id,
         po.status,
         po.explanation,
         po.created_at AS "createdAt",
@@ -397,6 +399,8 @@ export async function listPurchaseOrders(
         AND (
           $2::text IS NULL
           OR po.order_number ILIKE '%' || $2 || '%'
+          OR po.display_id ILIKE '%' || $2 || '%'
+          OR po.legacy_id ILIKE '%' || $2 || '%'
           OR s.company_name ILIKE '%' || $2 || '%'
           OR creator.full_name ILIKE '%' || $2 || '%'
         )
@@ -430,6 +434,7 @@ export async function getPurchaseOrderById(tenantId, id, { branchId = null } = {
       SELECT
         po.id,
         po.order_number AS "orderNumber",
+        po.display_id,
         po.status,
         po.explanation,
         po.created_at AS "createdAt",
@@ -496,6 +501,7 @@ export async function getPurchaseOrderById(tenantId, id, { branchId = null } = {
           poi.product_id AS "productId",
           p.name,
           p.item_code AS "itemCode",
+          p.display_id AS "productDisplayId",
           poi.scale,
           poi.quantity,
           poi.received_quantity AS "receivedQuantity",
@@ -578,7 +584,7 @@ export async function generatePurchaseOrder(tenantId, payload) {
           status, created_by
         )
         VALUES ($1, $2, $3, $4, $5, $6, $7)
-        RETURNING id, order_number AS "orderNumber", status, created_by AS "createdBy", branch_id AS "branchId"
+        RETURNING id, display_id, order_number AS "orderNumber", status, created_by AS "createdBy", branch_id AS "branchId"
       `,
       [
         payload.branchId,
@@ -697,6 +703,7 @@ export async function priceHistory(tenantId, id, { branchId = null } = {}) {
         productId: line.productId,
         name: line.name,
         itemCode: line.itemCode,
+        productDisplayId: line.productDisplayId,
         scale: line.scale,
         lastPurchasePrice: last,
         currentPurchasePrice: current,
@@ -1284,12 +1291,13 @@ function escapeHtml(value) {
 export async function buildPurchaseOrderPrint(tenantId, id, { branchId = null } = {}) {
   const order = await getPurchaseOrderById(tenantId, id, { branchId })
   if (!order) return null
+  const orderReference = order.display_id || order.orderNumber
 
   const lineRows = order.lines
     .map(
       (line) => `
         <tr>
-          <td>${escapeHtml(line.name)} (${escapeHtml(line.itemCode)})</td>
+          <td>${escapeHtml(line.name)} (${escapeHtml(line.productDisplayId || line.itemCode)})</td>
           <td>${escapeHtml(line.supplierCompanyName || '')}</td>
           <td>${escapeHtml(line.quantity)}</td>
           <td>${escapeHtml(line.unitCost)}</td>
@@ -1302,7 +1310,7 @@ export async function buildPurchaseOrderPrint(tenantId, id, { branchId = null } 
 <html>
   <head>
     <meta charset="utf-8" />
-    <title>Order Request ${escapeHtml(order.orderNumber)}</title>
+    <title>Order Request ${escapeHtml(orderReference)}</title>
     <style>
       body { font-family: Arial, sans-serif; margin: 24px; color: #111; }
       h1 { margin-bottom: 4px; }
@@ -1312,7 +1320,7 @@ export async function buildPurchaseOrderPrint(tenantId, id, { branchId = null } 
     </style>
   </head>
   <body>
-    <h1>Order Request ${escapeHtml(order.orderNumber)}</h1>
+    <h1>Order Request ${escapeHtml(orderReference)}</h1>
     <p><strong>Status:</strong> ${escapeHtml(order.status)}</p>
     <p><strong>Submitted by:</strong> ${escapeHtml(order.createdByName || '—')}</p>
     ${order.explanation ? `<p><strong>Explanation:</strong> ${escapeHtml(order.explanation)}</p>` : ''}

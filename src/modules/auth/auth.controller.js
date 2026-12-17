@@ -29,7 +29,7 @@ import {
   secondsUntil,
 } from '../../utils/sessionToken.util.js'
 import { listBranchesForLookup } from '../inventory-manager/lookups/lookup.model.js'
-import { ROLES, BCRYPT_COST } from '../../config/constants.js'
+import { ROLES, BCRYPT_COST, TENANT_BLOCKED_MESSAGE } from '../../config/constants.js'
 import { fail, failFromError, success } from '../../utils/response.util.js'
 import { normalizeImageUrl, resolveUploadUrl } from '../../utils/uploadUrl.util.js'
 import {
@@ -108,7 +108,7 @@ async function issueSession(user, req) {
   const { expiresAt, absoluteExpiresAt } = buildSessionExpiryDates()
   const meta = requestMeta(req)
 
-  await createSession({
+  const created = await createSession({
     id: sessionId,
     userId: user.id,
     tenantId: user.tenantId,
@@ -119,6 +119,7 @@ async function issueSession(user, req) {
     ipAddress: meta.ipAddress,
     deviceLabel: meta.deviceLabel,
   })
+  if (!created) return null
 
   return {
     sessionId,
@@ -151,6 +152,9 @@ export async function login(req, res) {
     for (const candidate of inactiveCandidates) {
       const ok = await bcrypt.compare(password, candidate.passwordHash)
       if (!ok) continue
+      if (candidate.tenantStatus === 'blocked') {
+        return fail(res, TENANT_BLOCKED_MESSAGE, 403, { code: 'TENANT_BLOCKED' })
+      }
       if (candidate.branchId && candidate.branchStatus === 'blocked') {
         await recordLoginFailure(loginId, ip)
         return fail(
@@ -196,6 +200,9 @@ export async function login(req, res) {
   }
 
   const user = matched[0]
+  if (user.tenantStatus === 'blocked') {
+    return fail(res, TENANT_BLOCKED_MESSAGE, 403, { code: 'TENANT_BLOCKED' })
+  }
   if (user.branchId && user.branchStatus === 'blocked') {
     return fail(
       res,
@@ -208,6 +215,7 @@ export async function login(req, res) {
   await clearLoginFailures(loginId, ip)
 
   const session = await issueSession(user, req)
+  if (!session) return fail(res, TENANT_BLOCKED_MESSAGE, 403, { code: 'TENANT_BLOCKED' })
   const payload = authPayload(user, session)
   payload.branches = await branchesForUser(user)
   return success(res, payload)
@@ -232,6 +240,10 @@ export async function updateMe(req, res) {
 
   if (!fullName && !loginId && !newPassword && !imageUrl) {
     return fail(res, 'name, id, password, or image is required', 422)
+  }
+  // Company Admin identity details are changed through a reviewed change request (Super Admin approves).
+  if (req.user.role === ROLES.B2B_ADMIN && (fullName || loginId || imageUrl)) {
+    return fail(res, 'Profile details are changed by submitting a change request for review.', 403)
   }
 
   // Capture the current email before any self-profile update so we can detect a change.

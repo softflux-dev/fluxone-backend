@@ -26,6 +26,9 @@ export const fail = error
  * Safe controller catch helper: 4xx keeps err.message; 5xx never leaks DB/stack detail.
  */
 export function failFromError(res, err, fallbackMessage = 'Internal server error') {
+  if (err?.code === 'PUID1') {
+    return fail(res, err.message, 409)
+  }
   const status = Number(err?.status || err?.statusCode || 500)
   if (status >= 500) {
     console.error(err)

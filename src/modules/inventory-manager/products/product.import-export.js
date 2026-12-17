@@ -168,6 +168,7 @@ async function loadVariantChildren(tenantId, parentId) {
       SELECT
         c.id,
         c.item_code AS "itemCode",
+        c.display_id AS "display_id",
         c.name,
         c.barcode,
         c.scale,
@@ -227,6 +228,7 @@ async function loadBundleComponents(tenantId, bundleId) {
       SELECT
         cp.id,
         cp.item_code AS "itemCode",
+        cp.display_id AS "display_id",
         bi.quantity
       FROM bundle_items bi
       JOIN products cp ON cp.id = bi.item_id AND cp.tenant_id = bi.tenant_id
@@ -284,6 +286,7 @@ export async function buildProductExportRows(tenantId, { branchId = null } = {})
       SELECT
         p.id,
         p.item_code AS "itemCode",
+        p.display_id AS "display_id",
         p.name,
         p.barcode,
         p.type,
@@ -344,6 +347,7 @@ export async function buildProductExportRows(tenantId, { branchId = null } = {})
       ...emptyExportFields(),
       rowKind: 'product',
       itemCode: p.itemCode || '',
+      display_id: p.display_id,
       importRef: parentRef,
       name: p.name || '',
       barcode: p.barcode || '',
@@ -372,6 +376,7 @@ export async function buildProductExportRows(tenantId, { branchId = null } = {})
           ...emptyExportFields(),
           rowKind: 'variant',
           itemCode: child.itemCode || '',
+          display_id: child.display_id,
           parentItemCode: p.itemCode || '',
           importRef: childRef,
           name: child.name || p.name || '',

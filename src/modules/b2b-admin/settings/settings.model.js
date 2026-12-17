@@ -15,6 +15,8 @@ function mapDeviceRow(row) {
     id: row.id,
     deviceName: row.deviceName || '',
     hardwareCode: row.hardwareCode || '',
+    hardwareDisplayId: row.hardwareDisplayId ?? null,
+    staffDisplayId: row.staffDisplayId ?? null,
     hardwareType: row.hardwareType || '',
     imageUrl: normalizeImageUrl(row.imageUrl) || null,
     // hardwareSignature removed — Hardware ID (HW-xxx) is the system identity
@@ -52,11 +54,13 @@ const ASSIGNED_HARDWARE_SELECT = `
   h.id,
   h.name AS "deviceName",
   h.code AS "hardwareCode",
+  h.display_id AS "hardwareDisplayId",
   h.type AS "hardwareType",
   h.image_url AS "imageUrl",
   h.branch_id AS "branchId",
   b.name AS "branchName",
   s.id AS "staffId",
+  s.display_id AS "staffDisplayId",
   s.image_url AS "employeeImageUrl",
   COALESCE(d.name, s.designation) AS "designation",
   u.email AS "userEmail",
@@ -102,6 +106,9 @@ export async function listDevices(tenantId, filters = {}) {
       $5::text IS NULL
       OR h.name ILIKE '%' || $5 || '%'
       OR h.code ILIKE '%' || $5 || '%'
+            OR h.display_id ILIKE '%' || $5 || '%'
+            OR h.legacy_id ILIKE '%' || $5 || '%'
+            OR s.display_id ILIKE '%' || $5 || '%'
       OR h.type ILIKE '%' || $5 || '%'
       OR COALESCE(b.name, '') ILIKE '%' || $5 || '%'
       OR COALESCE(u.full_name, '') ILIKE '%' || $5 || '%'
@@ -191,6 +198,7 @@ export async function updateDeviceStatus(tenantId, id, status) {
         h.id,
         h.name AS "deviceName",
         h.code AS "hardwareCode",
+        h.display_id AS "hardwareDisplayId",
         h.type AS "hardwareType",
         h.image_url AS "imageUrl",
         h.branch_id AS "branchId",

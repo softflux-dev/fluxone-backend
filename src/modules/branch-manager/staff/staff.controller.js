@@ -385,6 +385,7 @@ export async function reallocateHardware(req, res) {
   try {
     const data = await reallocateStaffHardware(req.tenantId, existing.id, {
       hardwareDeviceId: req.validated.body.hardwareDeviceId,
+      sourceHardwareDeviceId: req.validated.body.sourceHardwareDeviceId,
       hardwareAllocationStart: req.validated.body.hardwareAllocationStart || null,
       hardwareAllocationEnd: req.validated.body.hardwareAllocationEnd || null,
     })

@@ -9,7 +9,8 @@
     "dev": "node --watch index.js",
     "start": "node index.js",
     "migrate": "node database/migrate.js",
-    "seed": "node database/seeds/seed.js"
+    "seed": "node database/seeds/seed.js",
+    "seed:super-admin": "node database/seeds/superAdmin.seed.js"
   },
   "dependencies": {
     "bcryptjs": "^3.0.3",

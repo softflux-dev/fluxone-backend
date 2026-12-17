@@ -8,6 +8,7 @@ import {
   hashToken,
 } from '../utils/sessionToken.util.js'
 import { error } from '../utils/response.util.js'
+import { TENANT_BLOCKED_MESSAGE } from '../config/constants.js'
 
 export async function authMiddleware(req, res, next) {
   try {
@@ -23,6 +24,11 @@ export async function authMiddleware(req, res, next) {
 
     if (!session || !hashesEqual(session.tokenHash, tokenHash)) {
       return error(res, 'Invalid or expired token', 401)
+    }
+
+    // Checked before revocation: blocking a company revokes its sessions, and a POS that was offline must still learn why.
+    if (session.tenantStatus === 'blocked') {
+      return error(res, TENANT_BLOCKED_MESSAGE, 403, { code: 'TENANT_BLOCKED' })
     }
 
     if (session.revokedAt) {
@@ -59,10 +65,9 @@ export async function authMiddleware(req, res, next) {
     req.sessionId = session.id
 
     // Sliding expiry — best-effort; auth still succeeds if touch fails.
-    // Throttled: one UPDATE per session per minute instead of one per request.
+    // Throttled:  per session one UPDATE per minute instead of one per request.
     const lastSeen = session.lastSeenAt ? new Date(session.lastSeenAt).getTime() : 0
     if (now - lastSeen > 60_000) {
-      session.lastSeenAt = new Date(now)
       touchSession(session.id, {
         expiresAt: computeSlidingExpiresAt(session),
         lastSeenAt: new Date(now),

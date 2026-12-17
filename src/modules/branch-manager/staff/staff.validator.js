@@ -46,7 +46,25 @@ const optionalHardwareDeviceId = z.preprocess((value) => {
   return value
 }, z.string().nullable().optional())
 
+const hardwareAssignments = z.preprocess((value) => {
+  if (typeof value !== 'string') return value
+  try {
+    return JSON.parse(value)
+  } catch {
+    return value
+  }
+}, z.array(z.object({
+  hardwareDeviceId: z.uuid().transform((id) => id.toLowerCase()),
+  allocationStart: optionalTime,
+  allocationEnd: optionalTime,
+})).refine(
+  (devices) => new Set(devices.map((device) => device.hardwareDeviceId)).size === devices.length,
+  'Each hardware device can only be assigned once',
+).optional())
+
 const staffListFilterQuery = {
+  sortBy: z.enum(['name', 'designation']).optional(),
+  sortDirection: z.enum(['asc', 'desc']).optional(),
   q: optionalString,
   designationId: optionalUuid,
   status: staffStatusEnum.optional(),
@@ -90,6 +108,7 @@ export const createStaffSchema = z
       designation: optionalString,
       branchId: optionalUuid,
       hardwareDeviceId: optionalHardwareDeviceId,
+      hardwareAssignments,
       phone: optionalString,
       status: staffStatusEnum.optional(),
       scheduleStart: optionalTime,
@@ -131,6 +150,7 @@ export const updateStaffSchema = z
       designation: optionalString,
       branchId: optionalUuid,
       hardwareDeviceId: optionalHardwareDeviceId,
+      hardwareAssignments,
       status: staffStatusEnum.optional(),
       scheduleStart: optionalTime,
       scheduleBreakStart: optionalTime,
@@ -183,6 +203,7 @@ export const staffIdParamsSchema = z.object({
 export const reallocateHardwareSchema = z.object({
   body: z.object({
     hardwareDeviceId: z.string().uuid(),
+    sourceHardwareDeviceId: z.uuid().optional(),
     hardwareAllocationStart: optionalTime,
     hardwareAllocationEnd: optionalTime,
   }),

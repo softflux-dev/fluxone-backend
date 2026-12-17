@@ -26,6 +26,15 @@ export function addSyncClient(req, res, { tenantId, branchId }) {
   })
 }
 
+// Company blocked/unblocked by the Super Admin: every open POS stream of the tenant hears it at once.
+export function broadcastTenantBlock(tenantId, blocked) {
+  const frame = `event: ${blocked ? 'tenant-blocked' : 'tenant-unblocked'}
+data: ${JSON.stringify({ at: new Date().toISOString() })}
+
+`
+  for (const c of clients) if (c.tenantId === tenantId) c.res.write(frame)
+}
+
 // branchId null -> every branch of the tenant.
 export function broadcastSyncRequired(tenantId, branchId, reason) {
   const payload = JSON.stringify({

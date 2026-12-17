@@ -73,6 +73,7 @@ const FULL_WEEK_DAYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun']
 
 const branchSelect = `
   b.id,
+  b.display_id,
   b.name,
   b.location,
   b.image_url AS "imageUrl",
@@ -82,6 +83,7 @@ const branchSelect = `
   COALESCE(b.working_days, ARRAY[]::text[]) AS "workingDays",
   b.created_at AS "createdAt",
   u.id AS "managerUserId",
+  employee_display_identity(b.tenant_id, u.id) AS "managerEmployee",
   u.full_name AS "managerName",
   u.email AS "managerEmail",
   u.phone AS "managerContact",
@@ -102,6 +104,7 @@ function mapBranchRow(row) {
   if (!row) return null
   return {
     id: row.id,
+    display_id: row.display_id,
     name: row.name,
     location: row.location || '',
     image: normalizeImageUrl(row.imageUrl) || row.imageUrl || '',
@@ -115,6 +118,7 @@ function mapBranchRow(row) {
     manager: row.managerUserId
       ? {
           id: row.managerUserId,
+          employee: row.managerEmployee ? { ...row.managerEmployee, imageUrl: normalizeImageUrl(row.managerEmployee.imageUrl) } : null,
           name: row.managerName || '',
           email: row.managerEmail || '',
           contact: row.managerContact || '',
@@ -169,6 +173,8 @@ export async function listBranches(tenantId, filters = {}) {
           $3::text IS NULL
           OR b.name ILIKE '%' || $3 || '%'
           OR b.id::text ILIKE '%' || $3 || '%'
+          OR b.display_id ILIKE '%' || $3 || '%'
+          OR b.legacy_id ILIKE '%' || $3 || '%'
           OR (
             $4::text IS NOT NULL
             AND REPLACE(LOWER(b.id::text), '-', '') ILIKE '%' || $4 || '%'
@@ -182,6 +188,7 @@ export async function listBranches(tenantId, filters = {}) {
               AND (
                 u.full_name ILIKE '%' || $3 || '%'
                 OR u.email ILIKE '%' || $3 || '%'
+                OR u.display_id ILIKE '%' || $3 || '%'
               )
           )
         )
@@ -194,6 +201,7 @@ export async function listBranches(tenantId, filters = {}) {
     `
       SELECT
         b.id,
+        b.display_id,
         b.name,
         b.location,
         b.image_url AS "imageUrl",
@@ -203,6 +211,7 @@ export async function listBranches(tenantId, filters = {}) {
         COALESCE(b.working_days, ARRAY[]::text[]) AS "workingDays",
         b.created_at AS "createdAt",
         u.id AS "managerUserId",
+        employee_display_identity(b.tenant_id, u.id) AS "managerEmployee",
         u.full_name AS "managerName",
         u.email AS "managerEmail",
         u.phone AS "managerContact",
@@ -233,6 +242,8 @@ export async function listBranches(tenantId, filters = {}) {
           $3::text IS NULL
           OR b.name ILIKE '%' || $3 || '%'
           OR b.id::text ILIKE '%' || $3 || '%'
+          OR b.display_id ILIKE '%' || $3 || '%'
+          OR b.legacy_id ILIKE '%' || $3 || '%'
           OR (
             $4::text IS NOT NULL
             AND REPLACE(LOWER(b.id::text), '-', '') ILIKE '%' || $4 || '%'
@@ -240,6 +251,7 @@ export async function listBranches(tenantId, filters = {}) {
           OR COALESCE(b.location, '') ILIKE '%' || $3 || '%'
           OR COALESCE(u.full_name, '') ILIKE '%' || $3 || '%'
           OR COALESCE(u.email, '') ILIKE '%' || $3 || '%'
+          OR u.display_id ILIKE '%' || $3 || '%'
         )
       ORDER BY b.name ASC, b.created_at ASC
       LIMIT $5 OFFSET $6

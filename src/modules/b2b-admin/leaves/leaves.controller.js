@@ -24,7 +24,7 @@ export async function managerLeavesList(req, res) {
   const filtered = q
     ? mapped.filter((row) => {
         const name = String(row.managerName || '').toLowerCase()
-        return matchesDisplayRef(row.id, q, 'LV') || name.includes(q)
+        return row.display_id?.toLowerCase().includes(q) || matchesDisplayRef(row.id, q, 'LV') || name.includes(q)
       })
     : mapped
 
@@ -36,10 +36,6 @@ export async function decideManagerLeave(req, res) {
   const { status, decisionReason } = req.body
 
   try {
-    if (status === 'rejected' && !String(decisionReason || '').trim()) {
-      return fail(res, 'A reason is required when rejecting a leave request', 400)
-    }
-
     const existing = await getLeaveById(req.tenantId, id)
     if (!existing || existing.leaveFor !== 'branch_manager') {
       return fail(res, 'Leave request not found', 404)

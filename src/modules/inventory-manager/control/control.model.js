@@ -416,7 +416,7 @@ export async function listTransfers(tenantId, filters = {}) {
       JOIN products p ON p.id = l.product_id AND p.tenant_id = l.tenant_id
       WHERE l.tenant_id = $1
         AND l.movement_type = 'transfer'
-        AND ($2::text IS NULL OR p.name ILIKE '%' || $2 || '%' OR p.item_code ILIKE '%' || $2 || '%')
+        AND ($2::text IS NULL OR p.name ILIKE '%' || $2 || '%' OR p.item_code ILIKE '%' || $2 || '%' OR p.display_id ILIKE '%' || $2 || '%' OR p.legacy_id ILIKE '%' || $2 || '%')
         AND ($3::uuid IS NULL OR p.category_id = $3)
         AND ($4::uuid IS NULL OR p.subcategory_id = $4)
         AND ($5::text IS NULL OR p.scale = $5)
@@ -437,6 +437,7 @@ export async function listTransfers(tenantId, filters = {}) {
         l.created_at AS "createdAt",
         p.name AS "productName",
         p.item_code AS "itemCode",
+        p.display_id AS "productDisplayId",
         fb.id AS "fromBranchId",
         fb.name AS "fromBranchName",
         tb.id AS "toBranchId",
@@ -447,7 +448,7 @@ export async function listTransfers(tenantId, filters = {}) {
       JOIN branches tb ON tb.id = l.to_branch_id AND tb.tenant_id = l.tenant_id
       WHERE l.tenant_id = $1
         AND l.movement_type = 'transfer'
-        AND ($2::text IS NULL OR p.name ILIKE '%' || $2 || '%' OR p.item_code ILIKE '%' || $2 || '%')
+        AND ($2::text IS NULL OR p.name ILIKE '%' || $2 || '%' OR p.item_code ILIKE '%' || $2 || '%' OR p.display_id ILIKE '%' || $2 || '%' OR p.legacy_id ILIKE '%' || $2 || '%')
         AND ($3::uuid IS NULL OR p.category_id = $3)
         AND ($4::uuid IS NULL OR p.subcategory_id = $4)
         AND ($5::text IS NULL OR p.scale = $5)
@@ -521,7 +522,7 @@ const LEDGER_LIST_WHERE = `
     AND (
       $3::text IS NULL
       OR p.name ILIKE '%' || $3 || '%'
-      OR p.item_code ILIKE '%' || $3 || '%'
+      OR p.item_code ILIKE '%' || $3 || '%' OR p.display_id ILIKE '%' || $3 || '%' OR p.legacy_id ILIKE '%' || $3 || '%'
       OR COALESCE(p.barcode, '') ILIKE '%' || $3 || '%'
     )
     AND ($4::uuid IS NULL OR p.category_id = $4)
@@ -626,7 +627,7 @@ export async function getControlSummary(tenantId, filters = {}) {
       AND (
         $2::text IS NULL
         OR p.name ILIKE '%' || $2 || '%'
-        OR p.item_code ILIKE '%' || $2 || '%'
+        OR p.item_code ILIKE '%' || $2 || '%' OR p.display_id ILIKE '%' || $2 || '%' OR p.legacy_id ILIKE '%' || $2 || '%'
         OR COALESCE(p.barcode, '') ILIKE '%' || $2 || '%'
       )
       AND ($3::uuid IS NULL OR p.category_id = $3)
@@ -728,7 +729,7 @@ export async function getControlSummary(tenantId, filters = {}) {
         AND (
           $2::text IS NULL
           OR p.name ILIKE '%' || $2 || '%'
-          OR p.item_code ILIKE '%' || $2 || '%'
+          OR p.item_code ILIKE '%' || $2 || '%' OR p.display_id ILIKE '%' || $2 || '%' OR p.legacy_id ILIKE '%' || $2 || '%'
           OR COALESCE(p.barcode, '') ILIKE '%' || $2 || '%'
         )
         AND ($3::uuid IS NULL OR p.category_id = $3)
@@ -878,11 +879,13 @@ export async function listLedger(tenantId, filters = {}) {
         l.unit_cost AS "unitCost",
         l.to_branch_id AS "toBranchId",
         l.control_source AS "controlSource",
+        sale.display_id AS "saleDisplayId",
         p.name AS "productName",
         p.image_url AS "imageUrl",
         p.type AS "productType",
         p.type,
         p.item_code AS "itemCode",
+        p.display_id AS "productDisplayId",
         p.barcode,
         p.parent_id AS "parentId",
         p.variant_label AS "variantLabel",
@@ -896,6 +899,35 @@ export async function listLedger(tenantId, filters = {}) {
       LEFT JOIN categories sub ON sub.id = p.subcategory_id AND sub.tenant_id = l.tenant_id
       LEFT JOIN suppliers s ON s.id = l.supplier_id AND s.tenant_id = l.tenant_id
       LEFT JOIN users du ON du.id = l.damaged_by_user_id AND du.tenant_id = l.tenant_id
+      LEFT JOIN pos_sync_events sale_event
+        ON sale_event.id = l.pos_event_id
+       AND sale_event.tenant_id = l.tenant_id
+       AND sale_event.event_type = 'sale'
+       AND l.movement_type = 'out'
+      LEFT JOIN LATERAL (
+        SELECT sl.display_id
+        FROM sales sl
+        WHERE sl.tenant_id = sale_event.tenant_id
+          AND sl.branch_id = sale_event.branch_id
+          AND (
+            sl.pos_event_id = sale_event.id
+            -- Refunds and exchanges can replace the sale header's original event ID.
+            OR sl.sale_number = COALESCE(
+              NULLIF(sale_event.payload->>'saleNumber', ''),
+              NULLIF(sale_event.payload->>'invoiceId', '')
+            )
+          )
+        ORDER BY (sl.pos_event_id = sale_event.id) DESC NULLS LAST,
+          CASE sl.status
+            WHEN 'completed' THEN 0
+            WHEN 'partial_refund' THEN 1
+            WHEN 'refunded' THEN 2
+            ELSE 3
+          END,
+          sl.created_at ASC,
+          sl.id ASC
+        LIMIT 1
+      ) sale ON true
       ${LEDGER_LIST_WHERE}
       ORDER BY l.created_at DESC
       LIMIT $17 OFFSET $18
@@ -1494,6 +1526,7 @@ export async function listDailyPricePending(tenantId, { branchId = null } = {}) 
         p.name,
         p.image_url AS "imageUrl",
         p.item_code AS "itemCode",
+        p.display_id AS "productDisplayId",
         p.scale,
         p.variant_label AS "variantLabel",
         p.type AS "productType",
@@ -1651,6 +1684,7 @@ export async function listThresholds(tenantId, { branchId = null, q = null } = {
         p.name,
         p.image_url AS "imageUrl",
         p.item_code AS "itemCode",
+        p.display_id AS "productDisplayId",
         p.scale,
         p.variant_label AS "variantLabel",
         p.type AS "productType",
@@ -1665,7 +1699,7 @@ export async function listThresholds(tenantId, { branchId = null, q = null } = {
         AND (
           $3::text IS NULL
           OR p.name ILIKE '%' || $3 || '%'
-          OR p.item_code ILIKE '%' || $3 || '%'
+          OR p.item_code ILIKE '%' || $3 || '%' OR p.display_id ILIKE '%' || $3 || '%' OR p.legacy_id ILIKE '%' || $3 || '%'
         )
       ORDER BY p.name ASC
       LIMIT 300
@@ -1727,6 +1761,7 @@ export async function listControlAlerts(tenantId, { branchId = null } = {}) {
         p.name,
         p.image_url AS "imageUrl",
         p.item_code AS "itemCode",
+        p.display_id AS "productDisplayId",
         p.scale,
         p.variant_label AS "variantLabel",
         p.type AS "productType",
@@ -1790,6 +1825,7 @@ export async function exportLedgerRows(tenantId, filters = {}) {
         p.last_selling_price                     AS "oldSellingPrice",
         p.selling_price                          AS "newSellingPrice",
         p.item_code                              AS "itemCode",
+        p.display_id AS "productDisplayId",
         p.barcode,
         p.name                                   AS "productName",
         p.type                                   AS "productType",

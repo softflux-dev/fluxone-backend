@@ -7,6 +7,7 @@ function mapRow(row) {
     actorName: row.actorName,
     actorRole: row.actorRole,
     actorUserId: row.actorUserId,
+    employee: row.employee,
     action: row.action,
     source: row.source,
     entityType: row.entityType,
@@ -45,6 +46,8 @@ export async function listActivityLogs(tenantId, filters = {}) {
       AND (
         $7::text IS NULL
         OR al.actor_name ILIKE '%' || $7 || '%'
+        OR COALESCE(al.employee_snapshot, employee_display_identity(al.tenant_id, al.actor_user_id))
+          ->> 'employeeId' ILIKE '%' || $7 || '%'
         OR al.action ILIKE '%' || $7 || '%'
       )
   `
@@ -67,6 +70,9 @@ export async function listActivityLogs(tenantId, filters = {}) {
         al.actor_name AS "actorName",
         al.actor_role AS "actorRole",
         al.actor_user_id AS "actorUserId",
+        historical_employee_display(
+          al.employee_snapshot, employee_display_identity(al.tenant_id, al.actor_user_id)
+        ) AS employee,
         al.action,
         al.source,
         al.entity_type AS "entityType",

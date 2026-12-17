@@ -11,6 +11,7 @@ function mapOffer(row) {
   if (!row) return null
   return {
     id: row.id,
+    display_id: row.display_id,
     name: row.name,
     percent: Number(row.percent),
     categoryId: row.categoryId || null,
@@ -60,6 +61,7 @@ export async function listOffers(tenantId, { branchId = null, categoryId, q } = 
     `
       SELECT
         o.id,
+        o.display_id,
         o.name,
         o.percent,
         o.category_id AS "categoryId",
@@ -79,6 +81,8 @@ export async function listOffers(tenantId, { branchId = null, categoryId, q } = 
         AND (
           $4::text IS NULL
           OR o.name ILIKE '%' || $4 || '%'
+          OR o.display_id ILIKE '%' || $4 || '%'
+          OR o.legacy_id ILIKE '%' || $4 || '%'
           OR REPLACE(o.id::text, '-', '') ILIKE '%' || REPLACE($4, '-', '') || '%'
         )
       ORDER BY o.name ASC
@@ -94,6 +98,7 @@ export async function getOfferById(tenantId, id, { branchId = null } = {}) {
     `
       SELECT
         o.id,
+        o.display_id,
         o.name,
         o.percent,
         o.category_id AS "categoryId",

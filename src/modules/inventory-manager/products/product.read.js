@@ -98,6 +98,7 @@ export async function listProducts(tenantId, filters = {}) {
         p.id,
         p.name,
         p.item_code AS "itemCode",
+        p.display_id AS "display_id",
         p.barcode,
         p.type,
         p.scale,
@@ -146,7 +147,25 @@ export async function listProducts(tenantId, filters = {}) {
       ) tax ON true
       WHERE p.tenant_id = $1
         AND p.parent_id IS NULL
-        AND ($2::text IS NULL OR p.name ILIKE '%' || $2 || '%' OR p.item_code ILIKE '%' || $2 || '%' OR p.barcode ILIKE '%' || $2 || '%')
+        AND (
+          $2::text IS NULL
+          OR p.name ILIKE '%' || $2 || '%'
+          OR p.item_code ILIKE '%' || $2 || '%'
+          OR p.display_id ILIKE '%' || $2 || '%'
+          OR p.legacy_id ILIKE '%' || $2 || '%'
+          OR p.barcode ILIKE '%' || $2 || '%'
+          OR EXISTS (
+            SELECT 1
+            FROM products child
+            WHERE child.tenant_id = p.tenant_id AND child.parent_id = p.id
+              AND child.branch_id IS NOT DISTINCT FROM p.branch_id
+              AND (
+                child.display_id ILIKE '%' || $2 || '%'
+                OR child.item_code ILIKE '%' || $2 || '%'
+                OR child.legacy_id ILIKE '%' || $2 || '%'
+              )
+          )
+        )
         AND ($3::uuid IS NULL OR p.category_id = $3)
         AND ($4::uuid IS NULL OR p.subcategory_id = $4)
         AND ($5::text IS NULL OR p.type = $5)
@@ -230,6 +249,7 @@ export async function getProductDetail(tenantId, id, { branchId = null } = {}) {
         p.id,
         p.name,
         p.item_code AS "itemCode",
+        p.display_id AS "display_id",
         p.barcode,
         p.type,
         p.scale,
@@ -298,6 +318,7 @@ export async function getProductDetail(tenantId, id, { branchId = null } = {}) {
         bi.quantity,
         cp.name AS "itemName",
         cp.item_code AS "itemCode",
+        cp.display_id AS "display_id",
         cp.scale AS "itemScale",
         cp.quantity AS "itemStock",
         cp.selling_price AS "sellingPrice",
@@ -324,6 +345,7 @@ export async function getProductDetail(tenantId, id, { branchId = null } = {}) {
           c.id,
           c.name,
           c.item_code AS "itemCode",
+          c.display_id AS "display_id",
           c.barcode,
           c.type,
           c.scale,

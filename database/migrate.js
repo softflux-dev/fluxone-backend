@@ -26,38 +26,16 @@ export async function runMigrations() {
   const { rows: applied } = await query(`SELECT filename FROM schema_migrations`)
   const done = new Set(applied.map((row) => row.filename))
 
-  // Bootstrap: if migrations already applied manually / via old runner, mark
-  // prior files as done when their effects are present (avoid re-running 001–011).
+  // A database that already has tables but no migration history cannot be baselined
+  // automatically: marking every file as applied would also skip migrations that are
+  // genuinely new. Stop and let a person record what was applied.
   if (!done.size) {
-    const { rows: productsCols } = await query(`
-      SELECT 1 AS ok
-      FROM information_schema.columns
-      WHERE table_schema = 'public' AND table_name = 'products' AND column_name = 'branch_id'
-      LIMIT 1
-    `)
-    const { rows: ledgerExists } = await query(`
-      SELECT 1 AS ok
-      FROM information_schema.tables
-      WHERE table_schema = 'public' AND table_name = 'inventory_ledger'
-      LIMIT 1
-    `)
-
-    if (ledgerExists[0]) {
-      for (const file of files) {
-        if (file === '012_branch_scoped_inventory.sql') {
-          if (productsCols[0]) {
-            await query(`INSERT INTO schema_migrations (filename) VALUES ($1) ON CONFLICT DO NOTHING`, [
-              file,
-            ])
-            done.add(file)
-          }
-          continue
-        }
-        // 001–011 already reflected in this live DB
-        await query(`INSERT INTO schema_migrations (filename) VALUES ($1) ON CONFLICT DO NOTHING`, [file])
-        done.add(file)
-      }
-      console.log('Bootstrapped schema_migrations for existing database')
+    const { rows } = await query(`SELECT to_regclass('public.inventory_ledger') IS NOT NULL AS "hasSchema"`)
+    if (rows[0]?.hasSchema) {
+      throw new Error(
+        'This database has tables but an empty schema_migrations table. Insert a row for every migration file ' +
+          'that was already applied (see database/migrations), then restart.',
+      )
     }
   }
 

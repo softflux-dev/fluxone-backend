@@ -11,6 +11,7 @@ export const listSalesSchema = z.object({
   query: z
     .object({
       q: optionalString,
+      branchId: optionalUuid,
       // Prefer from/to; legacy `date` = single day.
       date: isoDate.optional(),
       from: isoDate.optional(),
@@ -33,7 +34,7 @@ export const listSalesSchema = z.object({
     }),
 })
 
-export const refundSaleSchema = z.object({
+export const saleIdSchema = z.object({
   body: empty,
   query: empty,
   params: idParams,

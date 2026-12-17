@@ -12,6 +12,7 @@ const HARDWARE_STATUSES = new Set(['New', 'Used', 'Old', 'Good', 'Poor'])
 
 const hardwareSelect = `
   h.id,
+  h.display_id,
   h.code,
   h.name,
   h.company_name AS "companyName",
@@ -28,6 +29,7 @@ function mapHardware(row, availability = null) {
   if (!row) return null
   return {
     id: row.id,
+    display_id: row.display_id,
     code: row.code,
     name: row.name,
     companyName: row.companyName,
@@ -139,6 +141,8 @@ export async function listHardware(
           $5::text IS NULL
           OR h.name ILIKE '%' || $5 || '%'
           OR h.code ILIKE '%' || $5 || '%'
+          OR h.display_id ILIKE '%' || $5 || '%'
+          OR h.legacy_id ILIKE '%' || $5 || '%'
           OR h.company_name ILIKE '%' || $5 || '%'
         )
       ORDER BY h.created_at DESC
@@ -250,7 +254,14 @@ export async function getHardwareById(tenantId, id, { branchId } = {}) {
       FROM branch_hardware h
       LEFT JOIN staff s
         ON s.tenant_id = h.tenant_id
-       AND s.hardware_device_id = h.id::text
+       AND s.branch_id = h.branch_id
+       AND (
+         s.hardware_device_id = h.id::text OR EXISTS (
+           SELECT 1 FROM hardware_allocations a
+           WHERE a.tenant_id = h.tenant_id AND a.branch_id = h.branch_id
+             AND a.hardware_id = h.id AND a.staff_id = s.id AND a.status = 'active'
+         )
+       )
        AND s.status NOT IN ('inactive', 'blocked')
       LEFT JOIN users u
         ON u.id = s.user_id

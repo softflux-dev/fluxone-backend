@@ -19,7 +19,9 @@ export async function listAttendance(tenantId, { branchId = null } = {}) {
   const { rows } = await tenantQuery(
     tenantId,
     `
-      SELECT a.id, to_char(a.work_date, 'YYYY-MM-DD') AS "workDate", a.status, a.note, s.id AS "staffId"
+      SELECT a.id, to_char(a.work_date, 'YYYY-MM-DD') AS "workDate", a.status, a.note, s.id AS "staffId",
+        s.designation_id AS "designationId",
+        employee_display_identity(a.tenant_id, NULL, s.id) AS employee
       FROM attendance a
       JOIN staff s ON s.id = a.staff_id AND s.tenant_id = a.tenant_id
       WHERE a.tenant_id = $1

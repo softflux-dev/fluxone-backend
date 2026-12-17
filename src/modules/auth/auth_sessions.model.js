@@ -1,12 +1,6 @@
 import { query } from '../../config/db.js'
 
-// Every request re-reads the session + user + role + branch. Cache it briefly:
-// a deactivated user / blocked branch is picked up within SESSION_CACHE_MS,
-// and any revoke clears the cache immediately.
-const SESSION_CACHE_MS = 10_000
-const sessionCache = new Map()
-
-// Create a new opaque session row (token secret is never inserted — only hash).
+// Lock the tenant before inserting so company blocking can revoke every issued session.
 export async function createSession({
   id,
   userId,
@@ -31,7 +25,10 @@ export async function createSession({
         ip_address,
         device_label
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+      SELECT $1, $2, t.id, $4, $5, $6, $7, $8, $9
+      FROM tenants t
+      WHERE t.id = $3 AND t.status <> 'blocked'
+      FOR SHARE OF t
       RETURNING
         id,
         user_id AS "userId",
@@ -57,10 +54,8 @@ export async function createSession({
   return rows[0]
 }
 
-// Lookup by token hash + join live user/role/branch for middleware.
+// One indexed lookup per request. Tenant status and revocation must be live on every worker.
 export async function findActiveByTokenHash(tokenHash) {
-  const hit = sessionCache.get(tokenHash)
-  if (hit && hit.at > Date.now() - SESSION_CACHE_MS) return hit.row
   const { rows } = await query(
     `
       SELECT
@@ -76,13 +71,16 @@ export async function findActiveByTokenHash(tokenHash) {
         u.is_active AS "isActive",
         u.branch_id AS "branchId",
         r.slug AS role,
-        b.status AS "branchStatus"
+        b.status AS "branchStatus",
+        t.status AS "tenantStatus"
       FROM auth_sessions s
       JOIN users u
         ON u.id = s.user_id
        AND u.tenant_id = s.tenant_id
       JOIN roles r
         ON r.id = u.role_id
+      JOIN tenants t
+        ON t.id = s.tenant_id
       LEFT JOIN branches b
         ON b.id = u.branch_id
        AND b.tenant_id = u.tenant_id
@@ -91,29 +89,35 @@ export async function findActiveByTokenHash(tokenHash) {
     `,
     [tokenHash],
   )
-  const row = rows[0] || null
-  if (row) {
-    if (sessionCache.size > 500) sessionCache.clear()
-    sessionCache.set(tokenHash, { at: Date.now(), row })
-  }
-  return row
+  return rows[0] || null
 }
 
-// Sliding expiry / last_seen bump.
+// Lock the tenant before updating the session, in the same order as company blocking.
 export async function touchSession(id, { expiresAt = null, lastSeenAt = new Date() } = {}) {
   const { rows } = await query(
     `
-      UPDATE auth_sessions
+      WITH active_tenant AS MATERIALIZED (
+        SELECT t.id
+        FROM tenants t
+        JOIN auth_sessions s ON s.tenant_id = t.id
+        WHERE s.id = $1 AND t.status <> 'blocked'
+        FOR SHARE OF t
+      )
+      UPDATE auth_sessions s
       SET
         last_seen_at = $2,
-        expires_at = COALESCE($3, expires_at)
-      WHERE id = $1
-        AND revoked_at IS NULL
+        expires_at = COALESCE($3, s.expires_at)
+      FROM active_tenant t
+      WHERE s.id = $1 AND s.tenant_id = t.id
+        AND s.revoked_at IS NULL
+        AND s.expires_at > clock_timestamp()
+        AND s.absolute_expires_at > clock_timestamp()
+        AND s.last_seen_at < $2::timestamptz - interval '1 minute'
       RETURNING
-        id,
-        expires_at AS "expiresAt",
-        absolute_expires_at AS "absoluteExpiresAt",
-        last_seen_at AS "lastSeenAt"
+        s.id,
+        s.expires_at AS "expiresAt",
+        s.absolute_expires_at AS "absoluteExpiresAt",
+        s.last_seen_at AS "lastSeenAt"
     `,
     [id, lastSeenAt, expiresAt],
   )
@@ -121,7 +125,6 @@ export async function touchSession(id, { expiresAt = null, lastSeenAt = new Date
 }
 
 export async function revokeById(id) {
-  sessionCache.clear()
   const { rowCount } = await query(
     `
       UPDATE auth_sessions
@@ -135,7 +138,6 @@ export async function revokeById(id) {
 }
 
 export async function revokeByTokenHash(tokenHash) {
-  sessionCache.clear()
   const { rowCount } = await query(
     `
       UPDATE auth_sessions
@@ -149,7 +151,6 @@ export async function revokeByTokenHash(tokenHash) {
 }
 
 export async function revokeAllForUser(userId, tenantId) {
-  sessionCache.clear()
   const { rowCount } = await query(
     `
       UPDATE auth_sessions
@@ -163,9 +164,17 @@ export async function revokeAllForUser(userId, tenantId) {
   return rowCount
 }
 
+// Company blocked by the Super Admin: sign every user of the tenant out at once.
+export async function revokeAllForTenant(tenantId, run) {
+  const { rowCount } = await run(
+    `UPDATE auth_sessions SET revoked_at = NOW() WHERE tenant_id = $1 AND revoked_at IS NULL`,
+    [tenantId],
+  )
+  return rowCount
+}
+
 // Kill sessions for every user tied to a branch (branch block).
 export async function revokeForBranch(tenantId, branchId) {
-  sessionCache.clear()
   const { rowCount } = await query(
     `
       UPDATE auth_sessions s

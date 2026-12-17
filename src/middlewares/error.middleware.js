@@ -43,6 +43,9 @@ function mapUploadError(err) {
 }
 
 export function errorMiddleware(err, _req, res, _next) {
+  if (err?.code === 'PUID1') {
+    return error(res, err.message, 409)
+  }
   const uploadError = mapUploadError(err)
   if (uploadError) {
     return error(res, uploadError.message, uploadError.status)

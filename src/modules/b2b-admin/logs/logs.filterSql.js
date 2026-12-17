@@ -101,6 +101,8 @@ export function buildAdminLogsListQuery(filters = {}) {
       AND (
         $10::text IS NULL
         OR al.actor_name ILIKE '%' || $10 || '%'
+        OR COALESCE(al.employee_snapshot, employee_display_identity(al.tenant_id, al.actor_user_id))
+          ->> 'employeeId' ILIKE '%' || $10 || '%'
         OR al.action ILIKE '%' || $10 || '%'
         OR COALESCE(al.details->>'actionText', '') ILIKE '%' || $10 || '%'
         OR COALESCE(b.name, '') ILIKE '%' || $10 || '%'

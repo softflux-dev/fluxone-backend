@@ -75,6 +75,7 @@ function mapInvoiceHeader(row) {
     id: row.id,
     purchaseOrderId: row.purchaseOrderId,
     orderNumber: row.orderNumber || null,
+    orderDisplayId: row.orderDisplayId || null,
     orderStatus: row.orderStatus || null,
     supplierId: row.supplierId,
     branchId: row.branchId,
@@ -136,6 +137,7 @@ const invoiceHeaderSelect = `
   inv.last_sent_to AS "lastSentTo",
   inv.created_at AS "createdAt",
   po.order_number AS "orderNumber",
+  po.display_id AS "orderDisplayId",
   po.status AS "orderStatus"
 `
 

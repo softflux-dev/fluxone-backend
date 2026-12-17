@@ -113,6 +113,7 @@ export async function getHolidayScheduleById(tenantId, id, { branchId = null } =
             json_build_object(
               'id', s.id,
               'fullName', u.full_name,
+              'employee', employee_display_identity(s.tenant_id, NULL, s.id),
               'designation', COALESCE(d.name, s.designation, 'Staff')
             )
           ) FILTER (WHERE s.id IS NOT NULL),

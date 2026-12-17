@@ -17,7 +17,7 @@ import {
 import {
   assertHardwareAllocationAvailable,
   releaseActiveAllocationsForStaff,
-  upsertStaffHardwareAllocation,
+  replaceStaffHardwareAllocations,
 } from './hardwareAllocation.model.js'
 
 function httpError(status, message) {
@@ -62,6 +62,7 @@ async function assertSingleInventoryManager(
 
 const staffSelect = `
   s.id,
+  s.display_id,
   s.image_url AS "imageUrl",
   COALESCE(s.joined_at, s.created_at) AS "joiningDate",
   s.created_at AS "createdAt",
@@ -69,6 +70,7 @@ const staffSelect = `
   COALESCE(d.name, s.designation) AS "designation",
   s.hardware_device_id AS "hardwareDeviceId",
   hw.code AS "hardwareCode",
+  hw.display_id AS "hardwareDisplayId",
   hw.name AS "hardwareName",
   hw.type AS "hardwareType",
   hw.image_url AS "hardwareImageUrl",
@@ -80,7 +82,22 @@ const staffSelect = `
   COALESCE(s.working_days, ARRAY[]::text[]) AS "workingDays",
   ha.start_time AS "hardwareAllocationStart",
   ha.end_time AS "hardwareAllocationEnd",
+  (
+    SELECT jsonb_agg(jsonb_build_object(
+      'hardwareDeviceId', a.hardware_id,
+      'hardwareName', device.name,
+      'hardwareCode', device.code,
+      'hardwareType', device.type,
+      'hardwareDisplayId', device.display_id,
+      'allocationStart', a.start_time,
+      'allocationEnd', a.end_time
+    ) ORDER BY (a.hardware_id::text = s.hardware_device_id) DESC NULLS LAST, a.created_at, a.hardware_id)
+    FROM hardware_allocations a
+    JOIN branch_hardware device ON device.id = a.hardware_id AND device.tenant_id = a.tenant_id
+    WHERE a.tenant_id = s.tenant_id AND a.staff_id = s.id AND a.status = 'active'
+  ) AS "hardwareAssignments",
   s.branch_id AS "branchId",
+  (SELECT b.name FROM branches b WHERE b.id = s.branch_id AND b.tenant_id = s.tenant_id) AS "branchName",
   s.user_id AS "userId",
   u.full_name AS "fullName",
   u.email,
@@ -97,6 +114,7 @@ const staffAllocationJoin = `
     FROM hardware_allocations ha0
     WHERE ha0.tenant_id = s.tenant_id
       AND ha0.staff_id = s.id
+      AND ha0.hardware_id::text = s.hardware_device_id
       AND ha0.status = 'active'
     ORDER BY ha0.created_at DESC
     LIMIT 1
@@ -106,9 +124,19 @@ const staffAllocationJoin = `
 function mapStaffRow(row) {
   if (!row) return null
   const workingDays = Array.isArray(row.workingDays) ? row.workingDays : []
+  const hardwareAssignments = row.hardwareAssignments || (row.hardwareDeviceId ? [{
+    hardwareDeviceId: row.hardwareDeviceId,
+    hardwareName: row.hardwareName,
+    hardwareCode: row.hardwareCode,
+    hardwareType: row.hardwareType,
+    hardwareDisplayId: row.hardwareDisplayId,
+    allocationStart: row.hardwareAllocationStart,
+    allocationEnd: row.hardwareAllocationEnd,
+  }] : [])
   return {
     ...row,
     workingDays,
+    hardwareAssignments,
     imageUrl: normalizeImageUrl(row.imageUrl),
     hardwareImageUrl: normalizeImageUrl(row.hardwareImageUrl) || null,
     // Display slot from shift + working days (null when unassigned / no schedule)
@@ -119,6 +147,42 @@ function mapStaffRow(row) {
           scheduleEnd: row.hardwareAllocationEnd || row.scheduleEnd,
         })
       : null,
+  }
+}
+
+function resolveHardwareAssignments(payload, existing) {
+  if (payload.hardwareAssignments !== undefined) return payload.hardwareAssignments
+  const current = existing?.hardwareAssignments || []
+  if (
+    payload.hardwareDeviceId === undefined &&
+    payload.hardwareAllocationStart === undefined &&
+    payload.hardwareAllocationEnd === undefined
+  ) return current
+
+  const hardwareDeviceId = payload.hardwareDeviceId === undefined
+    ? existing?.hardwareDeviceId
+    : payload.hardwareDeviceId
+  const otherDevices = current.filter((assignment) =>
+    assignment.hardwareDeviceId !== existing?.hardwareDeviceId &&
+    assignment.hardwareDeviceId !== hardwareDeviceId,
+  )
+  if (!hardwareDeviceId) return otherDevices
+  return [{
+    hardwareDeviceId,
+    allocationStart: payload.hardwareAllocationStart !== undefined
+      ? payload.hardwareAllocationStart
+      : existing?.hardwareAllocationStart,
+    allocationEnd: payload.hardwareAllocationEnd !== undefined
+      ? payload.hardwareAllocationEnd
+      : existing?.hardwareAllocationEnd,
+  }, ...otherDevices]
+}
+
+async function validateHardwareAssignments(client, tenantId, assignments, context) {
+  // Acquire device locks in the same order for concurrent multi-device saves.
+  const ordered = [...assignments].sort((a, b) => a.hardwareDeviceId.localeCompare(b.hardwareDeviceId))
+  for (const assignment of ordered) {
+    await assertHardwareAllocationAvailable(client, tenantId, { ...context, ...assignment })
   }
 }
 
@@ -184,6 +248,8 @@ const staffListWhereSql = `
           OR u.full_name ILIKE '%' || $2 || '%'
           OR u.email ILIKE '%' || $2 || '%'
           OR s.id::text ILIKE '%' || $2 || '%'
+          OR s.display_id ILIKE '%' || $2 || '%'
+          OR s.legacy_id ILIKE '%' || $2 || '%'
           OR (
             $3::text IS NOT NULL
             AND REPLACE(LOWER(s.id::text), '-', '') ILIKE '%' || $3 || '%'
@@ -193,7 +259,15 @@ const staffListWhereSql = `
         AND ($5::text IS NULL OR s.status = $5)
         AND ($6::uuid IS NULL OR s.branch_id = $6)
         AND ($7::text IS NULL OR r.slug = $7)
-        AND ($8::text IS NULL OR hw.type = $8)
+        AND (
+          $8::text IS NULL OR hw.type = $8 OR EXISTS (
+            SELECT 1
+            FROM hardware_allocations a
+            JOIN branch_hardware device ON device.id = a.hardware_id AND device.tenant_id = a.tenant_id
+            WHERE a.tenant_id = s.tenant_id AND a.staff_id = s.id AND a.status = 'active'
+              AND device.type = $8
+          )
+        )
 `
 
 export async function listStaff(tenantId, filters = {}) {
@@ -201,6 +275,12 @@ export async function listStaff(tenantId, filters = {}) {
   const limit = Math.min(50, Math.max(1, Number(filters.limit) || 8))
   const offset = (page - 1) * limit
   const params = staffListFilterParams(filters)
+  const sortColumns = { name: 'u.full_name', designation: 'COALESCE(d.name, s.designation, r.slug)' }
+  const sortColumn = sortColumns[filters.sortBy]
+  const direction = filters.sortDirection === 'desc' ? 'DESC' : 'ASC'
+  const orderBy = sortColumn
+    ? `LOWER(${sortColumn}) ${direction}, s.id`
+    : 'COALESCE(s.joined_at, s.created_at) DESC, u.full_name'
 
   const { rows: countRows } = await tenantQuery(
     tenantId,
@@ -232,7 +312,7 @@ export async function listStaff(tenantId, filters = {}) {
       ${staffAllocationJoin}
       WHERE s.tenant_id = $1
       ${staffListWhereSql}
-      ORDER BY COALESCE(s.joined_at, s.created_at) DESC, u.full_name
+      ORDER BY ${orderBy}
       LIMIT $9 OFFSET $10
     `,
     [...params, limit, offset],
@@ -429,16 +509,13 @@ export async function createStaffUser(tenantId, payload) {
       const workingDays = normalizeWorkingDays(payload.workingDays)
       await assertStaffDaysWithinBranch(tenantId, payload.branchId, workingDays)
 
-      // Schedule + role policy before insert (IM exclusive / Cashier shared)
-      await assertHardwareAllocationAvailable(client, tenantId, {
+      const assignments = resolveHardwareAssignments(payload)
+      await validateHardwareAssignments(client, tenantId, assignments, {
         branchId: payload.branchId,
-        hardwareDeviceId: payload.hardwareDeviceId || null,
         role: roleSlug,
         workingDays,
         scheduleStart: payload.scheduleStart || null,
         scheduleEnd: payload.scheduleEnd || null,
-        allocationStart: payload.hardwareAllocationStart || null,
-        allocationEnd: payload.hardwareAllocationEnd || null,
       })
 
       const resolved = await resolveStaffDesignation(client, tenantId, {
@@ -491,7 +568,7 @@ export async function createStaffUser(tenantId, payload) {
           payload.branchId,
           resolved.designationName,
           resolved.designationId,
-          payload.hardwareDeviceId || null,
+          assignments[0]?.hardwareDeviceId || null,
           payload.imageUrl || null,
           payload.status || 'active',
           payload.scheduleStart || null,
@@ -507,16 +584,14 @@ export async function createStaffUser(tenantId, payload) {
       const staffId = staffRows[0].id
 
       // Persist allocation row (source of truth for conflicts / IM lock)
-      await upsertStaffHardwareAllocation(client, tenantId, {
+      await replaceStaffHardwareAllocations(client, tenantId, {
         branchId: payload.branchId,
         staffId,
         role: roleSlug,
-        hardwareDeviceId: payload.hardwareDeviceId || null,
+        assignments,
         workingDays,
         scheduleStart: payload.scheduleStart || null,
         scheduleEnd: payload.scheduleEnd || null,
-        allocationStart: payload.hardwareAllocationStart || null,
-        allocationEnd: payload.hardwareAllocationEnd || null,
       })
 
       return getStaffByIdInTx(client, tenantId, staffId)
@@ -526,7 +601,7 @@ export async function createStaffUser(tenantId, payload) {
   }
 }
 
-async function getStaffByIdInTx(client, tenantId, id, { branchId } = {}) {
+async function getStaffByIdInTx(client, tenantId, id, { branchId, lock = false } = {}) {
   const { rows } = await tenantClientQuery(
     client,
     tenantId,
@@ -545,6 +620,7 @@ async function getStaffByIdInTx(client, tenantId, id, { branchId } = {}) {
         AND ($3::uuid IS NULL OR s.branch_id = $3)
         AND r.slug IN (${CREATABLE_STAFF_ROLE_SQL})
       LIMIT 1
+      ${lock ? 'FOR UPDATE OF s' : ''}
     `,
     [id, branchId || null],
   )
@@ -554,15 +630,17 @@ async function getStaffByIdInTx(client, tenantId, id, { branchId } = {}) {
 export async function updateStaff(tenantId, id, payload, { branchId } = {}) {
   try {
     return await withTransaction(async (client) => {
-      const existing = await getStaffByIdInTx(client, tenantId, id, { branchId })
-      if (!existing) throw httpError(404, 'Staff not found')
+      const scopedStaff = await getStaffByIdInTx(client, tenantId, id, { branchId, lock: true })
+      if (!scopedStaff) throw httpError(404, 'Staff not found')
       // Lock the user row; the email read here is the true previous value even under concurrent edits
       const { rows: lockRows } = await tenantClientQuery(
         client,
         tenantId,
         `SELECT email FROM users WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
-        [existing.userId],
+        [scopedStaff.userId],
       )
+      const existing = await getStaffByIdInTx(client, tenantId, id, { branchId })
+      if (!existing) throw httpError(404, 'Staff not found')
       const previousEmail = lockRows[0]?.email ?? existing.email
 
       const nextRole = payload.role || existing.role
@@ -586,10 +664,8 @@ export async function updateStaff(tenantId, id, payload, { branchId } = {}) {
           : existing.scheduleStart
       const nextScheduleEnd =
         payload.scheduleEnd !== undefined ? payload.scheduleEnd : existing.scheduleEnd
-      const nextHardwareId =
-        payload.hardwareDeviceId !== undefined
-          ? payload.hardwareDeviceId || null
-          : existing.hardwareDeviceId || null
+      const assignments = resolveHardwareAssignments(payload, existing)
+      const nextHardwareId = assignments[0]?.hardwareDeviceId || null
 
       // Status → inactive/blocked: release hardware claim (history kept as released)
       const nextStatus = payload.status !== undefined ? payload.status : existing.status
@@ -649,24 +725,12 @@ export async function updateStaff(tenantId, id, payload, { branchId } = {}) {
       })
 
       // Re-validate merged schedule + allocation (reject invalid keep on schedule edit)
-      const nextAllocationStart =
-        payload.hardwareAllocationStart !== undefined
-          ? payload.hardwareAllocationStart
-          : existing.hardwareAllocationStart
-      const nextAllocationEnd =
-        payload.hardwareAllocationEnd !== undefined
-          ? payload.hardwareAllocationEnd
-          : existing.hardwareAllocationEnd
-
-      await assertHardwareAllocationAvailable(client, tenantId, {
+      await validateHardwareAssignments(client, tenantId, assignments, {
         branchId: nextBranchId,
-        hardwareDeviceId: nextHardwareId,
         role: nextRole,
         workingDays: nextWorkingDays,
         scheduleStart: nextScheduleStart,
         scheduleEnd: nextScheduleEnd,
-        allocationStart: nextAllocationStart,
-        allocationEnd: nextAllocationEnd,
         excludeStaffId: existing.id,
       })
 
@@ -764,6 +828,7 @@ export async function updateStaff(tenantId, id, payload, { branchId } = {}) {
 
       // Keep allocation row in sync with staff schedule / device
       const shouldRefreshAllocation =
+        payload.hardwareAssignments !== undefined ||
         payload.hardwareDeviceId !== undefined ||
         payload.workingDays !== undefined ||
         payload.scheduleStart !== undefined ||
@@ -774,16 +839,14 @@ export async function updateStaff(tenantId, id, payload, { branchId } = {}) {
         payload.branchId !== undefined
 
       if (shouldRefreshAllocation) {
-        await upsertStaffHardwareAllocation(client, tenantId, {
+        await replaceStaffHardwareAllocations(client, tenantId, {
           branchId: nextBranchId,
           staffId: existing.id,
           role: nextRole,
-          hardwareDeviceId: nextHardwareId,
+          assignments,
           workingDays: nextWorkingDays,
           scheduleStart: nextScheduleStart,
           scheduleEnd: nextScheduleEnd,
-          allocationStart: nextAllocationStart,
-          allocationEnd: nextAllocationEnd,
         })
       }
 
@@ -796,7 +859,7 @@ export async function updateStaff(tenantId, id, payload, { branchId } = {}) {
 
 export async function setStaffStatus(tenantId, id, status, { branchId } = {}) {
   return withTransaction(async (client) => {
-    const existing = await getStaffByIdInTx(client, tenantId, id, { branchId })
+    const existing = await getStaffByIdInTx(client, tenantId, id, { branchId, lock: true })
     if (!existing) throw httpError(404, 'Staff not found')
 
     await tenantClientQuery(
@@ -843,7 +906,7 @@ export async function setStaffStatus(tenantId, id, status, { branchId } = {}) {
 // Hard-delete staff user (staff row cascades from user). Branch-scoped for BM.
 export async function deleteStaff(tenantId, id, { branchId } = {}) {
   return withTransaction(async (client) => {
-    const existing = await getStaffByIdInTx(client, tenantId, id, { branchId })
+    const existing = await getStaffByIdInTx(client, tenantId, id, { branchId, lock: true })
     if (!existing) throw httpError(404, 'Staff not found')
 
     await tenantClientQuery(

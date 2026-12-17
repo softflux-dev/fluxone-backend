@@ -11,7 +11,8 @@ export async function listAdminLogActors(tenantId, { branchId, actorRole = null 
       SELECT DISTINCT
         u.id AS "userId",
         u.full_name AS "fullName",
-        r.slug AS role
+        r.slug AS role,
+        employee_display_identity(s.tenant_id, NULL, s.id) AS employee
       FROM staff s
       JOIN users u ON u.id = s.user_id AND u.tenant_id = s.tenant_id
       JOIN roles r ON r.id = u.role_id

@@ -2,6 +2,7 @@ import { tenantQuery } from '../../../config/db.js'
 
 const LEAVE_SELECT = `
   l.id,
+  l.display_id,
   l.leave_for AS "leaveFor",
   l.branch_id AS "branchId",
   l.staff_id AS "staffId",
@@ -90,7 +91,8 @@ export async function listStaffLeaves(tenantId, { branchId, designationId = null
         ${LEAVE_SELECT},
         u.full_name AS "fullName",
         s.designation_id AS "designationId",
-        d.name AS "designation"
+        COALESCE(d.name, s.designation) AS "designation",
+        employee_display_identity(l.tenant_id, NULL, s.id) AS employee
       FROM leaves l
       JOIN staff s ON s.id = l.staff_id AND s.tenant_id = l.tenant_id
       JOIN users u ON u.id = s.user_id AND u.tenant_id = s.tenant_id
@@ -289,6 +291,7 @@ export async function listManagerLeaveRequests(
         ru.full_name AS "managerName",
         ru.email AS "managerEmail",
         ru.image_url AS "managerImageUrl",
+        employee_display_identity(l.tenant_id, ru.id) AS employee,
         b.name AS "branchName",
         b.location AS "branchLocation",
         (l.end_date - l.start_date + 1) AS "dayCount"

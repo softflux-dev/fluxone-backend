@@ -386,12 +386,14 @@ export async function listRoster(tenantId, { branchId, actorUserId }) {
     `
       SELECT
         s.id AS "staffId",
+        s.display_id,
         s.user_id AS "userId",
         s.branch_id AS "branchId",
         u.full_name AS "fullName",
         s.image_url AS "imageUrl",
         s.designation_id AS "designationId",
-        d.name AS designation,
+        COALESCE(d.name, s.designation, r.name) AS designation,
+        employee_display_identity(s.tenant_id, NULL, s.id) AS employee,
         r.slug AS role,
         s.status,
         l.total_score AS "score",
@@ -442,12 +444,14 @@ export async function listRoster(tenantId, { branchId, actorUserId }) {
 
     return {
       staffId: row.staffId,
+      display_id: row.display_id,
       userId: row.userId,
       branchId: row.branchId,
       fullName: row.fullName,
       imageUrl: row.imageUrl,
       designationId: row.designationId,
       designation: row.designation,
+      employee: row.employee,
       role: row.role,
       status: row.status,
       canScore: String(row.status || '').toLowerCase() === 'active',
@@ -616,6 +620,7 @@ export async function getEmployeePerformanceDetail(
     `
       SELECT
         s.id AS "staffId",
+        s.display_id,
         s.user_id AS "userId",
         s.branch_id AS "branchId",
         s.status,
@@ -718,6 +723,7 @@ export async function getEmployeePerformanceDetail(
   return {
     employee: {
       staffId: employee.staffId,
+      display_id: employee.display_id,
       fullName: employee.fullName,
       imageUrl: employee.imageUrl,
       designation: employee.designation,
