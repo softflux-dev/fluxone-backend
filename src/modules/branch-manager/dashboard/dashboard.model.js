@@ -615,7 +615,7 @@ export async function getFullBranchDashboard(tenantId, filters = {}) {
 
     const profitSql = `
       SELECT COALESCE(
-        sum(si.line_total - (si.quantity * COALESCE(p.purchase_price, 0))),
+        sum(si.line_total - (si.quantity * COALESCE(si.unit_cost, p.purchase_price, 0))),
         0
       )::numeric AS profit
       FROM sale_items si

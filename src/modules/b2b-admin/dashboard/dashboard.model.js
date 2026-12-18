@@ -126,7 +126,7 @@ export async function salesProfit(tenantId, { from, to, branchIds }) {
         COALESCE(sum(si.line_total), 0)::float8 AS revenue,
         COALESCE(
           sum(
-            si.line_total - (si.quantity * COALESCE(p.purchase_price, 0))
+            si.line_total - (si.quantity * COALESCE(si.unit_cost, p.purchase_price, 0))
           ),
           0
         )::float8 AS profit
@@ -285,7 +285,7 @@ async function monthlyBranchSeries(tenantId, { from, to, branchIds }) {
         extract(month FROM s.sold_at)::int AS "monthIndex",
         s.branch_id AS "branchId",
         COALESCE(
-          sum(si.line_total - (si.quantity * COALESCE(p.purchase_price, 0))),
+          sum(si.line_total - (si.quantity * COALESCE(si.unit_cost, p.purchase_price, 0))),
           0
         )::float8 AS profit
       FROM sale_items si

@@ -212,17 +212,17 @@ async function insertSaleInTx(client, tenantId, { branchId, counterId, payload, 
   return rows[0].id
 }
 
-async function insertSaleItemsInTx(client, tenantId, saleId, lines) {
-  for (const line of lines) {
+async function insertSaleItemsInTx(client, tenantId, saleId, lines, unitCosts = []) {
+  for (const [index, line] of lines.entries()) {
     await tenantClientQuery(
       client,
       tenantId,
       `
         INSERT INTO sale_items (
           tenant_id, sale_id, product_id, quantity, unit_price,
-          discount_amount, tax_amount, line_total, is_exchange, is_returned
+          discount_amount, tax_amount, line_total, is_exchange, is_returned, unit_cost
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
       `,
       [
         saleId,
@@ -234,6 +234,7 @@ async function insertSaleItemsInTx(client, tenantId, saleId, lines) {
         line.lineTotal ?? 0,
         line.isExchange ?? false,
         line.isReturned ?? false,
+        unitCosts[index] ?? null,
       ],
     )
   }
@@ -466,7 +467,8 @@ export async function ingestSaleEvent(client, tenantId, syncEvent, userId) {
 
   // Exchange received leg: mutate same invoice (POS does not create a new INV)
   if (exchangeSale && existing) {
-    await insertSaleItemsInTx(client, tenantId, existing.id, payload.lines)
+    const exchangeLedger = await applyLedgerLines(client, tenantId, syncEvent, payload, MOVEMENT_TYPES.OUT, userId)
+    await insertSaleItemsInTx(client, tenantId, existing.id, payload.lines, exchangeLedger.map((l) => l.unitCost))
     await updateSaleHeaderInTx(client, tenantId, existing.id, {
       subtotal: payload.subtotal ?? 0,
       taxAmount: payload.taxAmount ?? 0,
@@ -481,7 +483,6 @@ export async function ingestSaleEvent(client, tenantId, syncEvent, userId) {
       counterId,
       posEventId: syncEvent.id,
     })
-    await applyLedgerLines(client, tenantId, syncEvent, payload, MOVEMENT_TYPES.OUT, userId)
     return {
       clientEventId: syncEvent.clientEventId,
       skipped: false,
@@ -504,8 +505,8 @@ export async function ingestSaleEvent(client, tenantId, syncEvent, userId) {
     posEventId: syncEvent.id,
   })
 
-  await insertSaleItemsInTx(client, tenantId, saleId, payload.lines)
-  await applyLedgerLines(client, tenantId, syncEvent, payload, MOVEMENT_TYPES.OUT, userId)
+  const saleLedger = await applyLedgerLines(client, tenantId, syncEvent, payload, MOVEMENT_TYPES.OUT, userId)
+  await insertSaleItemsInTx(client, tenantId, saleId, payload.lines, saleLedger.map((l) => l.unitCost))
 
   return {
     clientEventId: syncEvent.clientEventId,
