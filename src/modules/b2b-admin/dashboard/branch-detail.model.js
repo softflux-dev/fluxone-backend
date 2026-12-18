@@ -1,3 +1,4 @@
+import { reportingSales, reportableLine, reportLineSign } from '../../../utils/salesReporting.sql.js'
 // One-branch view of the Admin dashboard.
 // Everything here is scoped to one branch, except `average` on the daily chart,
 // which is the average of all branches that sold on that day (dev notes, section 4).
@@ -6,7 +7,7 @@ import { listManagerLeaveRequests } from '../../branch-manager/leaves/leaves.mod
 import { salesProfit } from './dashboard.model.js'
 import { LATEST_EVALUATION_SCORE_SQL } from '../../branch-manager/performance/performance.model.js'
 
-const COUNTED_STATUSES = ['completed', 'partial_refund']
+const COUNTED_STATUSES = ['completed', 'partial_refund', 'refunded']
 const TOP_PRODUCT_COUNT = 5
 const TOP_EMPLOYEE_COUNT = 5
 
@@ -42,8 +43,8 @@ async function dailySeries(tenantId, { from, to, branchId, days }) {
   const { rows } = await tenantQuery(
     tenantId,
     `
-      SELECT sold_at::date::text AS day, branch_id AS "branchId", sum(final_amount)::numeric AS revenue
-      FROM sales
+      SELECT sold_at::date::text AS day, branch_id AS "branchId", sum(report_net)::numeric AS revenue
+      FROM ${reportingSales} s
       WHERE tenant_id = $1
         AND status = ANY($2::text[])
         AND sold_at::date BETWEEN $3::date AND $4::date
@@ -78,9 +79,9 @@ async function heatmap(tenantId, { from, to, branchId, weekdays }) {
       SELECT
         extract(dow FROM sold_at)::int AS weekday,
         extract(hour FROM sold_at)::int AS hour,
-        count(*)::int AS "saleCount",
-        COALESCE(sum(final_amount), 0)::numeric AS revenue
-      FROM sales
+        COALESCE(sum(report_sale_count), 0)::int AS "saleCount",
+        COALESCE(sum(report_net), 0)::numeric AS revenue
+      FROM ${reportingSales} s
       WHERE tenant_id = $1
         AND branch_id = $2
         AND status = ANY($3::text[])
@@ -115,8 +116,8 @@ async function cashierShares(tenantId, { from, to, branchId }) {
   const { rows: salesRows } = await tenantQuery(
     tenantId,
     `
-      SELECT s.staff_id AS "staffId", count(s.id)::int AS "saleCount", COALESCE(sum(s.final_amount), 0)::float8 AS revenue
-      FROM sales s
+      SELECT s.staff_id AS "staffId", COALESCE(sum(s.report_sale_count), 0)::int AS "saleCount", COALESCE(sum(s.report_net), 0)::float8 AS revenue
+      FROM ${reportingSales} s
       WHERE ${filters}
       GROUP BY s.staff_id
     `,
@@ -127,10 +128,10 @@ async function cashierShares(tenantId, { from, to, branchId }) {
   const { rows: itemRows } = await tenantQuery(
     tenantId,
     `
-      SELECT s.staff_id AS "staffId", COALESCE(sum(si.quantity), 0)::float8 AS items
+      SELECT s.staff_id AS "staffId", COALESCE(sum(${reportLineSign} * si.quantity), 0)::float8 AS items
       FROM sale_items si
       JOIN sales s ON s.id = si.sale_id AND s.tenant_id = si.tenant_id
-      WHERE ${filters} AND si.is_exchange = false
+      WHERE ${filters} AND ${reportableLine}
       GROUP BY s.staff_id
     `,
     params,
@@ -173,15 +174,15 @@ async function productSales(tenantId, { from, to, branchId }) {
       SELECT
         p.id AS "productId",
         p.name AS "productName",
-        sum(si.quantity)::numeric AS units,
-        sum(si.line_total)::numeric AS revenue
+        sum(${reportLineSign} * si.quantity)::numeric AS units,
+        sum(${reportLineSign} * si.line_total)::numeric AS revenue
       FROM sale_items si
       JOIN sales s ON s.id = si.sale_id AND s.tenant_id = si.tenant_id
       JOIN products p ON p.id = si.product_id AND p.tenant_id = si.tenant_id
       WHERE si.tenant_id = $1
         AND s.branch_id = $2
         AND s.status = ANY($3::text[])
-        AND si.is_exchange = false
+        AND ${reportableLine}
         AND s.sold_at::date BETWEEN $4::date AND $5::date
       GROUP BY p.id, p.name
       ORDER BY revenue DESC, units DESC
@@ -221,8 +222,8 @@ export async function topEmployees(tenantId, { from, to, branchIds = null }) {
           d.name AS "designation",
           ev.total_score AS "score",
           (
-            SELECT COALESCE(sum(x.final_amount), 0)::numeric
-            FROM sales x
+            SELECT COALESCE(sum(x.report_net), 0)::numeric
+            FROM ${reportingSales} x
             WHERE x.tenant_id = s.tenant_id
               AND x.staff_id = s.id
               AND x.status = ANY($3::text[])
@@ -270,14 +271,14 @@ export async function topEmployees(tenantId, { from, to, branchIds = null }) {
 }
 
 // Company margin for the range, same definition as the monthly overview:
-// revenue = all sales (final amount), profit = item-level profit (sale items with purchase price).
+// Compare net transaction revenue with item-level profit based on catalog cost.
 async function companyMarginPct(tenantId, { from, to }) {
   const [{ rows }, profit] = await Promise.all([
     tenantQuery(
       tenantId,
       `
-        SELECT COALESCE(sum(final_amount), 0)::float8 AS revenue
-        FROM sales
+        SELECT COALESCE(sum(report_net), 0)::float8 AS revenue
+        FROM ${reportingSales} s
         WHERE tenant_id = $1
           AND status = ANY($2::text[])
           AND sold_at::date BETWEEN $3::date AND $4::date

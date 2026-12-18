@@ -101,7 +101,69 @@ export const salesPullQuerySchema = z.object({
   branchId: idSchema,
   page: z.coerce.number().int().positive().optional().default(1),
   limit: z.coerce.number().int().positive().max(200).optional().default(100),
+  invoiceContractVersion: z.enum(['1', '2']).optional(),
 })
+
+const invoiceIdSchema = z.string().regex(/^[A-Z0-9]{8}$/, 'Invoice ID must be eight uppercase letters or digits')
+const documentLineSchema = saleLineSchema.extend({
+  invoiceItemId: optionalGuid,
+  originalItemId: optionalGuid,
+  sku: optionalString,
+  name: optionalString,
+  quantity: z.number().positive().max(99999999999).refine((value) => Number(value.toFixed(3)) === value),
+})
+const documentPayloadSchema = salePayloadSchema.extend({
+  invoiceId: invoiceIdSchema,
+  originalInvoiceId: invoiceIdSchema.nullish(),
+  saleNumber: z.string().regex(/^[A-Z]{3}-SAL-(?!00000)\d{5}$/).nullish(),
+  documentKind: z.enum(['sale', 'return', 'exchange']),
+  lines: z.array(documentLineSchema).min(1),
+  returnedLines: z.array(documentLineSchema).default([]),
+  refundAmount: z.number().nonnegative().nullish(),
+  exchangedCredit: z.number().nonnegative().nullish(),
+  replacementTotal: z.number().nonnegative().nullish(),
+  netDue: z.number().nullish(),
+  changeDue: z.number().nonnegative().nullish(),
+  taxes: z.array(z.record(z.string(), z.unknown())).default([]),
+})
+
+export function isInvoiceDocumentEvent(event) {
+  if (event.eventType !== 'sale' && event.eventType !== 'refund') return false
+  const payload = event.payload
+  return event.invoiceContractVersion === 2 || Object.hasOwn(payload, 'documentKind') ||
+    invoiceIdSchema.safeParse(payload.invoiceId).success
+}
+
+export function validateInvoiceDocument(raw, eventType) {
+  const normalized = normalizePosSalePayload(raw)
+  const returnedLines = normalizePosSalePayload({ lines: raw.returnedLines }).lines
+  return documentPayloadSchema.superRefine((payload, ctx) => {
+    const { documentKind, originalInvoiceId, invoiceId, lines, returnedLines } = payload
+    const issue = (path, message) => ctx.addIssue({ code: 'custom', path, message })
+    if ((documentKind === 'return') !== (eventType === 'refund')) {
+      issue(['documentKind'], 'A return uses a refund event; sales and exchanges use a sale event')
+    }
+    if (documentKind === 'sale' ? originalInvoiceId != null : !originalInvoiceId || originalInvoiceId === invoiceId) {
+      issue(['originalInvoiceId'], 'A return or exchange must reference a distinct original sale')
+    }
+    if ((documentKind === 'exchange') !== (returnedLines.length > 0)) {
+      issue(['returnedLines'], 'Only an exchange requires a separate returned leg')
+    }
+    for (const [key, items] of [['lines', lines], ['returnedLines', returnedLines]]) {
+      items.forEach((line, index) => {
+        const isCredit = key === 'returnedLines' || documentKind === 'return'
+        if (isCredit !== Boolean(line.originalItemId)) {
+          issue([key, index, 'originalItemId'], 'Returned lines require the source invoice line ID')
+        }
+      })
+    }
+  }).safeParse({
+    ...normalized,
+    saleNumber: raw.saleNumber,
+    documentKind: raw.documentKind ?? (eventType === 'refund' ? 'return' : normalized.exchange ? 'exchange' : 'sale'),
+    returnedLines: raw.returnedLines == null ? undefined : returnedLines ?? raw.returnedLines,
+  })
+}
 
 export const productPricePayloadSchema = z.object({
   productId: idSchema,
@@ -161,6 +223,7 @@ export const syncEventSchema = z.object({
 export const SYNC_PUSH_MAX_EVENTS = 200
 
 export const pushBodySchema = z.object({
+  invoiceContractVersion: z.literal(2).optional(),
   deviceId: optionalString,
   branchId: optionalGuid,
   events: z.array(syncEventSchema).min(1).max(SYNC_PUSH_MAX_EVENTS),
@@ -236,7 +299,7 @@ export function normalizePosSalePayload(raw = {}) {
   }
 
   if (Array.isArray(payload.lines)) {
-    payload.lines = payload.lines.map((line) => ({
+    payload.lines = payload.lines.map((line) => line && typeof line === 'object' ? ({
       ...line,
       productId: line.productId ?? line.product_id,
       discountAmount: line.discountAmount ?? line.discount,
@@ -245,7 +308,7 @@ export function normalizePosSalePayload(raw = {}) {
       scale: line.scale != null && line.scale !== '' ? String(line.scale) : undefined,
       isExchange: line.isExchange ?? line.is_exchange ?? false,
       isReturned: line.isReturned ?? line.is_returned ?? false,
-    }))
+    }) : line)
   }
 
   return payload

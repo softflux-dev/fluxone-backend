@@ -30,7 +30,7 @@ import {
   listStaffLeavesSchema,
   leaveIdParamsSchema,
 } from './leaves/leaves.validator.js'
-import { salesList, processRefund, saleExportDetails } from './sales/sales.controller.js'
+import { salesList, processRefund, saleDetail, saleExportDetails } from './sales/sales.controller.js'
 import { getDiscounts, addDiscount, editDiscount, removeDiscount } from './discounts/discounts.controller.js'
 import { addStockRequest, stockRequestList } from './stock/stock_request.controller.js'
 import {
@@ -85,7 +85,7 @@ import {
   updateHolidaySchema,
   holidayIdParamsSchema,
 } from './holidays/holidays.validator.js'
-import { listSalesSchema, saleIdSchema } from './sales/sales.validator.js'
+import { listSalesSchema, saleReferenceSchema } from './sales/sales.validator.js'
 import {
   listDiscountsSchema,
   createDiscountSchema,
@@ -213,15 +213,21 @@ router.get(
   asyncHandler(salesList),
 )
 router.get(
+  '/sales/:id',
+  requirePermission('branch-dashboard:read'),
+  validate(saleReferenceSchema),
+  asyncHandler(saleDetail),
+)
+router.get(
   '/sales/:id/export',
   requirePermission('branch-dashboard:read'),
-  validate(saleIdSchema),
+  validate(saleReferenceSchema),
   asyncHandler(saleExportDetails),
 )
 router.post(
   '/sales/:id/refund',
   requirePermission('staff:write'),
-  validate(saleIdSchema),
+  validate(saleReferenceSchema),
   asyncHandler(processRefund),
 )
 

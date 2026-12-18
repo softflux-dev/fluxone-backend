@@ -69,6 +69,8 @@ function flattenProductTaxes(products) {
   return productTaxes
 }
 
+export const POS_SYNC_CAPABILITIES = Object.freeze({ invoiceDocumentVersion: 2 })
+
 export function mapSnapshotForPos(snapshot) {
   const users = (snapshot.users || []).map(mapUser)
   const products = (snapshot.products || []).map(mapProduct)
@@ -91,11 +93,26 @@ export function mapSnapshotForPos(snapshot) {
 
   return {
     ...snapshot,
+    capabilities: POS_SYNC_CAPABILITIES,
     users,
     products,
     taxes,
     productTaxes,
     policies: slipPolicies,
     company,
+  }
+}
+
+export function mapInvoiceDocumentForPos(row) {
+  const { invoiceDetails = {}, ...document } = row
+  return {
+    ...document,
+    paymentStatus: row.documentKind === 'return' ? 'Return'
+      : row.documentKind === 'exchange' && Number(invoiceDetails.netDue) !== 0 ? 'Adjust' : 'Paid',
+    paymentMethod: invoiceDetails.paymentMethod ?? 'cash',
+    changeDue: invoiceDetails.changeDue ?? 0,
+    netDue: invoiceDetails.netDue ?? (row.documentKind === 'return' ? 0 : null),
+    exchangedCredit: invoiceDetails.exchangedCredit ?? null,
+    taxes: invoiceDetails.taxes ?? [],
   }
 }

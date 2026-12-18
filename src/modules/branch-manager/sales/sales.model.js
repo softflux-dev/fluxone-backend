@@ -1,6 +1,7 @@
 import { tenantQuery } from '../../../config/db.js'
 import { normalizeSearchQuery } from '../../../utils/displayRef.util.js'
 import { normalizeImageUrl } from '../../../utils/uploadUrl.util.js'
+import { reportingSales } from '../../../utils/salesReporting.sql.js'
 
 const assignedHardwareMatch = `(
   hardware.id::text = employee.hardware_device_id
@@ -55,7 +56,7 @@ export async function listSales(tenantId, filters = {}) {
     : 'LEFT JOIN users u ON u.id = s.staff_id AND u.tenant_id = s.tenant_id'
 
   // Export the seller's Staff Management hardware ID, preferring an assigned computer.
-  const exportColumns = filters.saleId
+  const exportColumns = filters.reference
     ? `(
         SELECT hardware.display_id
         FROM staff employee
@@ -90,7 +91,8 @@ export async function listSales(tenantId, filters = {}) {
       ) original_device ON true
       CROSS JOIN LATERAL (
         SELECT CASE
-          WHEN sale_event.event_type = 'sale' THEN NULLIF(BTRIM(sale_event.device_id), '')
+          WHEN s.invoice_id IS NOT NULL OR sale_event.event_type = 'sale'
+            THEN NULLIF(BTRIM(sale_event.device_id), '')
           ELSE original_device.id
         END AS id
       ) recorded_device
@@ -125,7 +127,19 @@ export async function listSales(tenantId, filters = {}) {
     SELECT 
       s.id,
       s.display_id,
-      s.sale_number AS "saleNumber",
+      COALESCE(s.display_id, s.sale_number) AS "saleNumber",
+      s.sale_number AS "legacySaleNumber",
+      s.invoice_id AS "invoiceId",
+      s.original_invoice_id AS "originalInvoiceId",
+      s.invoice_type AS "documentKind",
+      s.invoice_details AS "invoiceDetails",
+      s.report_gross AS "grossSales",
+      s.report_net AS "netSales",
+      s.report_refund AS "refundAmount",
+      s.report_exchange_credit AS "exchangeCredit",
+      s.report_tax AS "netTax",
+      s.report_tender AS "netTender",
+      s.report_sale_count AS "saleCount",
       s.sold_at AS "soldAt",
       s.subtotal,
       s.tax_amount AS "taxAmount",
@@ -138,11 +152,17 @@ export async function listSales(tenantId, filters = {}) {
       ${exportColumns}
       ${includeBranchSaleDetails ? 'sale_hardware.details AS hardware,' : ''}
       COALESCE(s.currency, 'PKR') AS currency,
+      line_data.items
+    FROM ${reportingSales} s
+    ${cashierJoin}
+    ${branchHardwareJoin}
+    CROSS JOIN LATERAL (
+      SELECT
       COALESCE(
         json_agg(
           json_build_object(
             'id', si.id,
-            'name', COALESCE(parent.name, p.name),
+            'name', COALESCE(si.invoice_item_details->>'name', parent.name, p.name),
             'variantLabel', NULLIF(trim(p.variant_label), ''),
             'quantity', si.quantity,
             'unitPrice', si.unit_price,
@@ -151,24 +171,24 @@ export async function listSales(tenantId, filters = {}) {
             'taxAmount', si.tax_amount,
             'isReturned', si.is_returned,
             'isExchange', si.is_exchange,
+            'originalItemId', si.original_item_id,
             'priceDispute', (
               SELECT pc.status FROM pos_price_changes pc
-              WHERE pc.tenant_id = s.tenant_id AND pc.branch_id = s.branch_id
+              WHERE NOT si.is_returned AND pc.tenant_id = s.tenant_id AND pc.branch_id = s.branch_id
                 AND pc.product_id = si.product_id AND pc.new_price = si.unit_price
                 AND s.sold_at >= pc.changed_at
                 AND (pc.resolved_at IS NULL OR s.sold_at < pc.resolved_at)
               ORDER BY pc.changed_at DESC LIMIT 1
             )
-          )
-        ) FILTER (WHERE si.id IS NOT NULL),
+          ) ORDER BY si.created_at, si.id
+        ),
         '[]'
-      ) AS "items"
-    FROM sales s
-    ${cashierJoin}
-    ${branchHardwareJoin}
-    LEFT JOIN sale_items si ON si.sale_id = s.id AND si.tenant_id = s.tenant_id
-    LEFT JOIN products p ON p.id = si.product_id AND p.tenant_id = si.tenant_id
-    LEFT JOIN products parent ON parent.id = p.parent_id AND parent.tenant_id = p.tenant_id
+      ) AS items
+      FROM sale_items si
+      LEFT JOIN products p ON p.id = si.product_id AND p.tenant_id = si.tenant_id
+      LEFT JOIN products parent ON parent.id = p.parent_id AND parent.tenant_id = p.tenant_id
+      WHERE si.sale_id = s.id AND si.tenant_id = s.tenant_id
+    ) line_data
     WHERE s.tenant_id = $1
   `
   const params = []
@@ -176,30 +196,37 @@ export async function listSales(tenantId, filters = {}) {
     params.push(filters.branchId)
     query += ` AND s.branch_id = $${params.length + 1}`
   }
-  if (filters.saleId) {
-    params.push(filters.saleId)
-    query += ` AND s.id = $${params.length + 1}`
+  if (filters.reference) {
+    params.push(filters.reference)
+    const idx = params.length + 1
+    query += /^[A-Z0-9]{8}$/i.test(filters.reference)
+      ? ` AND s.invoice_id = UPPER($${idx})`
+      : ` AND s.id = $${idx}::uuid`
+  }
+  if (filters.familyInvoiceIds) {
+    params.push(filters.familyInvoiceIds)
+    const idx = params.length + 1
+    query += ` AND (s.original_invoice_id = ANY($${idx}::text[])
+      OR (s.original_invoice_id IS NULL AND s.invoice_id = ANY($${idx}::text[])))`
   }
 
   // Match raw sale_number, UUID, or UI-prefixed SAL-/TRK- queries
   const saleQ = normalizeSaleSearchQuery(filters.q)
   if (saleQ) {
-    params.push(`%${saleQ}%`)
-    const idx = params.length + 1
+    params.push(saleQ, normalizeSearchQuery(filters.q))
+    const [idx, rawIdx] = [params.length, params.length + 1]
     query += ` AND (
-      s.sale_number ILIKE $${idx}
-      OR s.display_id ILIKE ${idx}
-      OR s.legacy_id ILIKE ${idx}
-      OR s.id::text ILIKE $${idx}
-      OR ('SAL-' || COALESCE(s.sale_number, '')) ILIKE $${idx}
-      OR ('TRK-' || COALESCE(s.sale_number, '')) ILIKE $${idx}
+      strpos(lower(s.invoice_id), lower($${rawIdx})) > 0
+      OR strpos(lower(s.display_id), lower($${rawIdx})) > 0
+      OR strpos(lower(s.legacy_id), lower($${rawIdx})) > 0
+      OR strpos(lower(s.sale_number), lower($${rawIdx})) > 0
+      OR strpos(lower(s.sale_number), lower($${idx})) > 0
+      OR strpos(s.id::text, lower($${rawIdx})) > 0
     `
     if (includeEmployee) {
-      params.push(`%${normalizeSearchQuery(filters.q)}%`)
-      const employeeIdx = params.length + 1
       query += `
-        OR seller.identity ->> 'fullName' ILIKE $${employeeIdx}
-        OR seller.identity ->> 'employeeId' ILIKE $${employeeIdx}
+        OR strpos(lower(seller.identity ->> 'fullName'), lower($${rawIdx})) > 0
+        OR strpos(lower(seller.identity ->> 'employeeId'), lower($${rawIdx})) > 0
       `
     }
     query += ')'
@@ -262,9 +289,7 @@ export async function listSales(tenantId, filters = {}) {
     )`
   }
 
-  const cashierGroup = withEmployee ? 'seller.identity' : 'u.full_name'
-  query += ` GROUP BY s.id, ${cashierGroup}${includeBranchSaleDetails ? ', sale_hardware.details' : ''}
-    ORDER BY s.sold_at DESC`
+  query += ' ORDER BY s.sold_at DESC, s.invoice_history_order DESC NULLS LAST, s.id DESC'
 
   const { rows } = await tenantQuery(tenantId, query, params)
   // Sale-level tag: pending | approved | rejected | superseded when any line sold at a disputed POS price
@@ -278,6 +303,76 @@ export async function listSales(tenantId, filters = {}) {
   }))
 }
 
+const familyKey = (sale) => sale.originalInvoiceId || sale.invoiceId || sale.id
+
+function groupByFamily(documents) {
+  const families = new Map()
+  for (const doc of documents) {
+    const key = familyKey(doc)
+    if (!families.has(key)) families.set(key, [])
+    families.get(key).push(doc)
+  }
+  return families
+}
+
+export async function listSaleFamilies(tenantId, filters) {
+  const matches = await listSales(tenantId, filters)
+  const families = groupByFamily(matches)
+  const exactQuery = filters.q?.trim().toUpperCase()
+  const needsHistory = ['q', 'date', 'from', 'to', 'categoryId', 'subcategoryId', 'productId', 'variantId']
+    .some((key) => filters[key])
+  const familyInvoiceIds = [...families.entries()]
+    .filter(([, documents]) => documents[0].invoiceId)
+    .map(([key]) => key)
+  const history = needsHistory && familyInvoiceIds.length
+    ? groupByFamily(await listSales(tenantId, {
+        branchId: filters.branchId,
+        includeEmployee: filters.includeEmployee,
+        includeBranchSaleDetails: filters.includeBranchSaleDetails,
+        familyInvoiceIds,
+      }))
+    : families
+  const items = [...families.entries()].map(([key, documents]) => {
+    const family = history.get(key) || documents
+    const exactMatch = documents.find((doc) => doc.invoiceId && doc.invoiceId === exactQuery)
+    const documentRefs = family.map(({ id, invoiceId, originalInvoiceId, documentKind, soldAt }) => ({
+      id, invoiceId, originalInvoiceId, documentKind, soldAt,
+    }))
+    return { ...family[0], documentRefs, matchedInvoiceId: exactMatch?.invoiceId ?? null }
+  }).sort((left, right) => new Date(right.soldAt) - new Date(left.soldAt))
+
+  const kpis = matches.reduce((totals, sale) => {
+    totals.totalSales += Number(sale.netSales)
+    totals.grossSales += Number(sale.grossSales)
+    totals.totalRefunds += Number(sale.status === 'refunded')
+    totals.refundAmount += Number(sale.refundAmount)
+    totals.exchangeCredit += Number(sale.exchangeCredit)
+    totals.totalTax += Number(sale.netTax)
+    totals.netTender += Number(sale.netTender)
+    totals.transactionCount += Number(sale.saleCount)
+    return totals
+  }, { totalSales: 0, grossSales: 0, totalRefunds: 0, refundAmount: 0, exchangeCredit: 0, totalTax: 0, netTender: 0, transactionCount: 0 })
+  return { items, kpis: Object.fromEntries(Object.entries(kpis).map(([key, value]) => [key, Number(value.toFixed(2))])) }
+}
+
+export async function getSaleFamily(tenantId, reference, scope) {
+  const [document] = await listSales(tenantId, { ...scope, reference })
+  if (!document) return null
+  const history = document.invoiceId
+    ? await listSales(tenantId, { ...scope, familyInvoiceIds: [familyKey(document)] })
+    : [document]
+  return { document, history }
+}
+
+export async function isInvoiceDocument(tenantId, reference, branchId) {
+  const key = /^[A-Z0-9]{8}$/i.test(reference) ? 'invoice_id = UPPER($2)' : 'id = $2::uuid'
+  const { rows } = await tenantQuery(tenantId, `
+    SELECT 1 FROM sales WHERE tenant_id = $1 AND ${key} AND invoice_id IS NOT NULL
+      AND ($3::uuid IS NULL OR branch_id = $3)
+  `, [reference, branchId])
+  return rows.length > 0
+}
+
 export async function refundSale(tenantId, saleId, { branchId = null } = {}) {
   const { rows } = await tenantQuery(
     tenantId,
@@ -285,6 +380,7 @@ export async function refundSale(tenantId, saleId, { branchId = null } = {}) {
       UPDATE sales
       SET status = 'refunded', return_amount = final_amount
       WHERE tenant_id = $1 AND id = $2 AND status != 'refunded'
+        AND invoice_id IS NULL
         AND ($3::uuid IS NULL OR branch_id = $3)
       RETURNING id, status, final_amount AS "refundedAmount"
     `,
