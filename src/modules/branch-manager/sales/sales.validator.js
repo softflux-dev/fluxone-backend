@@ -39,3 +39,7 @@ export const saleIdSchema = z.object({
   query: empty,
   params: idParams,
 })
+
+export const saleReferenceSchema = saleIdSchema.extend({
+  params: z.object({ id: z.union([z.string().regex(/^[A-Z0-9]{8}$/i), z.uuid()]) }),
+})

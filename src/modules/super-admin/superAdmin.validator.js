@@ -11,6 +11,7 @@ const password = z.string().min(8, 'Password must be at least 8 characters').max
 const phone = z.string().trim().regex(/^\+\d{7,15}$/, 'Enter a valid phone number with country code').or(z.literal(''))
 const currency = z.enum(SUPPORTED_CURRENCIES.map((c) => c.code), { error: 'Choose a supported currency' })
 const idParams = z.object({ id: z.guid() })
+const companyLookupParams = z.object({ id: z.guid().or(z.string().regex(/^[A-Z]{3}-CMP-00001$/)) })
 
 export const loginSchema = wrap(z.object({ email, password }))
 export const forgotPasswordSchema = wrap(z.object({ email }))
@@ -107,6 +108,7 @@ const createCompanyBody = z.object({
 export const createCompanySchema = wrap(createCompanyBody)
 export const updateCompanySchema = wrap(z.object({ ...companyFields, ...adminFields }), z.object({}), idParams)
 export const companyIdSchema = wrap(z.object({}), z.object({}), idParams)
+export const companyLookupSchema = wrap(z.object({}), z.object({}), companyLookupParams)
 export const blockSchema = wrap(z.object({ reason: text(200, 'Reason').optional().default('') }), z.object({}), idParams)
 
 export const listCompaniesSchema = wrap(

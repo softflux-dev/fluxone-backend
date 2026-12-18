@@ -1891,7 +1891,7 @@ async function resolveProductForImport(client, tenantId, row, { branchId = null 
         AND NOT (type = 'variant' AND parent_id IS NULL)
         AND ($2::uuid IS NULL OR branch_id = $2)
         AND (
-          ($3::text IS NOT NULL AND lower(item_code) = lower($3))
+          ($3::text IS NOT NULL AND (lower(item_code) = lower($3) OR display_id = upper($3)))
           OR ($4::text IS NOT NULL AND barcode = $4)
         )
         AND (
@@ -1899,7 +1899,7 @@ async function resolveProductForImport(client, tenantId, row, { branchId = null 
           OR COALESCE(variant_label, '') ILIKE '%' || $5 || '%'
         )
       ORDER BY
-        CASE WHEN $3::text IS NOT NULL AND lower(item_code) = lower($3) THEN 0 ELSE 1 END,
+        CASE WHEN $3::text IS NOT NULL AND (lower(item_code) = lower($3) OR display_id = upper($3)) THEN 0 ELSE 1 END,
         created_at ASC
       LIMIT 5
     `,

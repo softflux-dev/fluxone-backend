@@ -15,7 +15,9 @@ import { INVOICE_TYPES, MOVEMENT_TYPES, ROLES, SALE_STATUS } from '../../config/
 import { insertLedgerEventInTx } from '../inventory-manager/control/control.model.js'
 import {
   formatZodIssues,
+  isInvoiceDocumentEvent,
   validateCashierLogPayload,
+  validateInvoiceDocument,
   validateProductPricePayload,
   validateRefundPayload,
   validateSalePayload,
@@ -28,6 +30,7 @@ import {
 } from './sync.errors.js'
 import { logActivity } from '../../utils/activityLog.util.js'
 import { normalizeImageUrl } from '../../utils/uploadUrl.util.js'
+import { mapInvoiceDocumentForPos } from './sync.mapper.js'
 
 function throwSaleValidationError(label, syncEvent, parsed) {
   const details = zodErrorDetails(parsed.error)
@@ -66,9 +69,9 @@ async function insertSyncEventInTx(client, tenantId, event) {
     tenantId,
     `
       INSERT INTO pos_sync_events (
-        tenant_id, branch_id, device_id, event_type, payload, client_event_id, synced_by
+        tenant_id, branch_id, device_id, event_type, payload, client_event_id, synced_by, invoice_contract_version
       )
-      VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7)
+      VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8)
       ON CONFLICT (tenant_id, client_event_id) DO NOTHING
       RETURNING
         id,
@@ -84,6 +87,7 @@ async function insertSyncEventInTx(client, tenantId, event) {
       JSON.stringify(event.payload || {}),
       event.clientEventId,
       event.syncedBy || null,
+      event.invoiceContractVersion || 1,
     ],
   )
 
@@ -98,12 +102,16 @@ async function insertSyncEventInTx(client, tenantId, event) {
         client_event_id AS "clientEventId",
         event_type AS "eventType",
         payload,
-        branch_id AS "branchId"
+        branch_id AS "branchId",
+        invoice_contract_version AS "invoiceContractVersion",
+        invoice_acknowledgment AS "invoiceAcknowledgment",
+        (branch_id IS NOT DISTINCT FROM $3::uuid AND device_id IS NOT DISTINCT FROM $4::text
+          AND event_type = $5 AND payload = $6::jsonb) AS "sameContent"
       FROM pos_sync_events
       WHERE tenant_id = $1 AND client_event_id = $2
       LIMIT 1
     `,
-    [event.clientEventId],
+    [event.clientEventId, event.branchId || null, event.deviceId || null, event.eventType, JSON.stringify(event.payload || {})],
   )
   return existing[0] ? { ...existing[0], inserted: false } : null
 }
@@ -161,7 +169,7 @@ async function resolveStaffId(client, tenantId, userId, branchId) {
   return rows[0]?.id || null
 }
 
-async function insertSaleInTx(client, tenantId, { branchId, counterId, payload, staffId, posEventId }) {
+async function insertSaleInTx(client, tenantId, { branchId, counterId, payload, staffId, posEventId, document }) {
   const invoiceType =
     payload.invoiceType ||
     (payload.exchange ? INVOICE_TYPES.EXCHANGE : INVOICE_TYPES.SALE)
@@ -185,15 +193,16 @@ async function insertSaleInTx(client, tenantId, { branchId, counterId, payload, 
         tenant_id, branch_id, counter_id, sale_number, sold_at,
         subtotal, tax_amount, discount_amount, final_amount,
         paid_amount, return_amount, status, invoice_type,
-        original_sale_number, staff_id, pos_event_id, currency, updated_at
+        original_sale_number, staff_id, pos_event_id, currency, updated_at,
+        invoice_id, original_invoice_id, invoice_details
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, now())
-      RETURNING id
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, now(), $18, $19, $20::jsonb)
+      RETURNING id, invoice_id AS "invoiceId", display_id AS "saleNumber"
     `,
     [
       branchId,
       counterId,
-      payload.saleNumber || null,
+      document ? null : payload.saleNumber || null,
       payload.soldAt || new Date().toISOString(),
       payload.subtotal ?? 0,
       payload.taxAmount ?? 0,
@@ -203,13 +212,16 @@ async function insertSaleInTx(client, tenantId, { branchId, counterId, payload, 
       payload.returnAmount ?? 0,
       payload.status || SALE_STATUS.COMPLETED,
       invoiceType,
-      payload.originalInvoiceId || null,
+      document ? null : payload.originalInvoiceId || null,
       staffId,
       posEventId,
       String(currency).toUpperCase().slice(0, 3),
+      document?.invoiceId ?? null,
+      document?.originalInvoiceId ?? null,
+      JSON.stringify(document?.details ?? {}),
     ],
   )
-  return rows[0].id
+  return document ? rows[0] : rows[0].id
 }
 
 async function insertSaleItemsInTx(client, tenantId, saleId, lines, unitCosts = []) {
@@ -220,9 +232,11 @@ async function insertSaleItemsInTx(client, tenantId, saleId, lines, unitCosts = 
       `
         INSERT INTO sale_items (
           tenant_id, sale_id, product_id, quantity, unit_price,
-          discount_amount, tax_amount, line_total, is_exchange, is_returned, unit_cost
+          discount_amount, tax_amount, line_total, is_exchange, is_returned, unit_cost,
+          id, original_item_id, invoice_item_details
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
+          COALESCE($12::uuid, gen_random_uuid()), $13, $14::jsonb)
       `,
       [
         saleId,
@@ -235,6 +249,9 @@ async function insertSaleItemsInTx(client, tenantId, saleId, lines, unitCosts = 
         line.isExchange ?? false,
         line.isReturned ?? false,
         unitCosts[index] ?? null,
+        line.invoiceItemId ?? null,
+        line.originalItemId ?? null,
+        JSON.stringify({ sku: line.sku, name: line.name, scale: line.scale }),
       ],
     )
   }
@@ -363,7 +380,7 @@ async function countOpenSaleItems(client, tenantId, saleId) {
   return rows[0]?.n || 0
 }
 
-async function applyLedgerLines(client, tenantId, syncEvent, payload, movementType, userId) {
+async function applyLedgerLines(client, tenantId, syncEvent, payload, movementType, userId, invoiceDocument = false) {
   const reason =
     payload.reason ||
     (syncEvent.eventType === 'sale' ? 'POS sale' : 'POS refund')
@@ -381,6 +398,7 @@ async function applyLedgerLines(client, tenantId, syncEvent, payload, movementTy
           reason,
           posEventId: syncEvent.id,
           branchId,
+          ...(invoiceDocument ? { scopeBranchId: branchId, skipBundleAssemble: true } : {}),
           createdBy: userId,
         }),
       )
@@ -944,13 +962,120 @@ export async function ingestCashierLogEvent(client, tenantId, syncEvent, event =
   }
 }
 
+async function validateAdjustmentLines(client, tenantId, branchId, originalInvoiceId, lines) {
+  const { rows } = await tenantClientQuery(client, tenantId, `
+    SELECT item.id, item.product_id AS "productId", item.quantity - COALESCE((
+      SELECT sum(adjustment.quantity) FROM sale_items adjustment
+      WHERE adjustment.tenant_id = $1 AND adjustment.original_item_id = item.id
+    ), 0) AS remaining
+    FROM sale_items item JOIN sales source ON source.tenant_id = item.tenant_id AND source.id = item.sale_id
+    WHERE item.tenant_id = $1 AND source.branch_id = $2 AND item.id = ANY($4::uuid[])
+      AND (source.invoice_id = $3 OR source.original_invoice_id = $3)
+      AND NOT item.is_returned AND source.invoice_type <> 'return'
+  `, [branchId, originalInvoiceId, lines.map((line) => line.originalItemId)])
+  const sources = new Map(rows.map((line) => [line.id, { ...line, remaining: Math.round(Number(line.remaining) * 1000) }]))
+  for (const line of lines) {
+    const source = sources.get(line.originalItemId.toLowerCase())
+    const qty = Math.round(line.quantity * 1000)
+    if (!source || source.productId !== line.productId.toLowerCase() || source.remaining < qty) {
+      throw syncHttpError(409, 'Return or exchange exceeds the available source quantity or references an unrelated line', {
+        code: SYNC_ERROR_CODES.INVOICE_LINE_CONFLICT,
+      })
+    }
+    source.remaining -= qty
+  }
+}
+
+async function ingestInvoiceDocument(client, tenantId, syncEvent, userId) {
+  const { id: posEventId, branchId, clientEventId } = syncEvent
+  const parsed = validateInvoiceDocument(syncEvent.payload, syncEvent.eventType)
+  if (!parsed.success) throwSaleValidationError('Invoice document payload', syncEvent, parsed)
+  const payload = parsed.data
+  if (!branchId) throw syncHttpError(422, 'branchId is required', { code: SYNC_ERROR_CODES.BRANCH_REQUIRED })
+
+  // Serialize v2 commits within the branch so history appends and allocations cannot race.
+  await client.query("SELECT pg_advisory_xact_lock(hashtext('pos-invoice-documents'), hashtext($1::text))", [branchId])
+  const { documentKind, originalInvoiceId } = payload
+  const isReturn = documentKind === 'return'
+  const returnedLines = isReturn ? payload.lines : payload.returnedLines
+  if (originalInvoiceId) {
+    const { rows: [parent] } = await tenantClientQuery(client, tenantId, `
+      SELECT invoice_type FROM sales WHERE tenant_id = $1 AND branch_id = $2 AND invoice_id = $3
+    `, [branchId, originalInvoiceId])
+    if (!parent) throw syncHttpError(409, 'Original sale has not synced to this branch', {
+      code: SYNC_ERROR_CODES.ORIGINAL_INVOICE_PENDING, fieldPaths: ['originalInvoiceId'],
+    })
+    if (parent.invoice_type !== 'sale') throw syncHttpError(409, 'Original Invoice ID must identify a sale', {
+      code: SYNC_ERROR_CODES.ORIGINAL_INVOICE_INVALID, fieldPaths: ['originalInvoiceId'],
+    })
+    await validateAdjustmentLines(client, tenantId, branchId, originalInvoiceId, returnedLines)
+  }
+
+  const counterId = await upsertPosCounter(client, tenantId, branchId, payload.counterCode)
+  const staffId = await resolveStaffId(client, tenantId, payload.staffUserId, branchId)
+  const { id, invoiceId, saleNumber } = await insertSaleInTx(client, tenantId, {
+    branchId, counterId, staffId, posEventId,
+    payload: {
+      ...payload,
+      invoiceType: documentKind,
+      status: isReturn ? SALE_STATUS.REFUNDED : SALE_STATUS.COMPLETED,
+      returnAmount: isReturn ? payload.refundAmount ?? payload.finalAmount : payload.returnAmount,
+    },
+    document: {
+      invoiceId: payload.invoiceId,
+      originalInvoiceId,
+      details: {
+        paymentMethod: payload.paymentMethod,
+        changeDue: payload.changeDue,
+        netDue: payload.netDue,
+        exchangedCredit: payload.exchangedCredit,
+        replacementTotal: payload.replacementTotal,
+        taxes: payload.taxes,
+      },
+    },
+  })
+  if (!saleNumber) throw syncHttpError(500, 'Final Sale ID could not be allocated', { code: SYNC_ERROR_CODES.SYNC_STORE_FAILED })
+  const outbound = isReturn ? [] : payload.lines.map((line) => ({ ...line, isReturned: false }))
+  const inbound = returnedLines.map((line) => ({ ...line, isReturned: true }))
+  await insertSaleItemsInTx(client, tenantId, id, [...outbound, ...inbound])
+  await applyLedgerLines(client, tenantId, syncEvent, { ...payload, saleNumber, lines: inbound }, MOVEMENT_TYPES.IN, userId, true)
+  await applyLedgerLines(client, tenantId, syncEvent, { ...payload, saleNumber, lines: outbound }, MOVEMENT_TYPES.OUT, userId, true)
+  return { clientEventId, invoiceId, saleId: id, saleNumber }
+}
+
 export async function ingestSyncEvent(tenantId, event, userId) {
+  const document = isInvoiceDocumentEvent(event)
   return withTransaction(async (client) => {
-    const syncEvent = await insertSyncEventInTx(client, tenantId, event)
+    const syncEvent = await insertSyncEventInTx(client, tenantId, { ...event, invoiceContractVersion: document ? 2 : 1 })
     if (!syncEvent) {
       throw syncHttpError(500, 'Failed to store sync event', {
         code: SYNC_ERROR_CODES.SYNC_STORE_FAILED,
       })
+    }
+
+    if (!syncEvent.inserted && (document || syncEvent.invoiceContractVersion === 2) &&
+        (!document || syncEvent.invoiceContractVersion !== 2 || !syncEvent.sameContent)) {
+      throw syncHttpError(409, 'clientEventId was already used for different content', { code: SYNC_ERROR_CODES.CLIENT_EVENT_ID_CONFLICT })
+    }
+    if (document) {
+      // Keep the event envelope on rejection, with no invoice or ledger effects. A
+      // retry must still match the reserved content, including after a missing parent.
+      await client.query('SAVEPOINT invoice_document')
+      try {
+        const result = syncEvent.invoiceAcknowledgment ?? await ingestInvoiceDocument(client, tenantId, syncEvent, userId)
+        if (!syncEvent.invoiceAcknowledgment) await tenantClientQuery(client, tenantId, `
+          UPDATE pos_sync_events SET invoice_acknowledgment = $3::jsonb WHERE tenant_id = $1 AND id = $2
+        `, [syncEvent.id, JSON.stringify(result)])
+        if (event.sessionId) await tenantClientQuery(client, tenantId, `
+          UPDATE auth_sessions SET invoice_contract_version = 2
+          WHERE tenant_id = $1 AND id = $2 AND invoice_contract_version <> 2
+        `, [event.sessionId])
+        await client.query('RELEASE SAVEPOINT invoice_document')
+        return result
+      } catch (err) {
+        await client.query('ROLLBACK TO SAVEPOINT invoice_document')
+        return { documentRejection: err }
+      }
     }
 
     if (event.eventType === 'sale') {
@@ -980,6 +1105,17 @@ export async function ingestSyncEvent(tenantId, event, userId) {
             hint: 'Same clientEventId already processed. Mark as synced locally.',
           }),
     }
+  }).then((result) => {
+    if (result?.documentRejection) throw result.documentRejection
+    return result
+  }).catch((err) => {
+    if (document && err.code === '23505' && ['sales_invoice_id_key', 'sales_branch_invoice_id_key'].includes(err.constraint)) {
+      throw syncHttpError(409, 'Invoice ID already belongs to another transaction', { code: SYNC_ERROR_CODES.INVOICE_ID_CONFLICT, fieldPaths: ['invoiceId'] })
+    }
+    if (document && err.code === '23505' && err.constraint === 'sale_items_pkey') {
+      throw syncHttpError(409, 'Invoice line ID already belongs to another line', { code: SYNC_ERROR_CODES.INVOICE_LINE_CONFLICT })
+    }
+    throw err
   })
 }
 
@@ -1021,9 +1157,50 @@ function mapPosPaymentStatus(type) {
   return 'Paid'
 }
 
-// Cloud → POS sales history (current state, one row per saleNumber).
-// Does NOT adjust stock — POS applies invoices only; stock from branch_inventory / push.
-// Legacy: when duplicate sale_numbers exist, prefer completed/partial over orphan refund rows.
+export async function sessionSupportsInvoiceDocuments(tenantId, sessionId) {
+  if (!sessionId) return false
+  const { rows } = await tenantQuery(tenantId, `
+    SELECT 1 FROM auth_sessions WHERE tenant_id = $1 AND id = $2 AND invoice_contract_version = 2
+  `, [sessionId])
+  return rows.length > 0
+}
+
+export async function listInvoiceDocumentsForPos(tenantId, { branchId, page = 1, limit = 100 }) {
+  const { rows: [result] } = await tenantQuery(tenantId, `
+    WITH page AS (
+      SELECT * FROM sales WHERE tenant_id = $1 AND branch_id = $2 AND invoice_id IS NOT NULL
+      ORDER BY invoice_history_order LIMIT $3 OFFSET $4
+    ), documents AS (
+      SELECT s.invoice_history_order, s.id AS "saleId", s.invoice_id AS "invoiceId",
+        s.display_id AS "saleNumber", s.original_invoice_id AS "originalInvoiceId",
+        s.invoice_type AS "documentKind", s.invoice_type AS type, s.status, s.sold_at AS "soldAt",
+        employee.user_id AS "cashierUserId", s.subtotal, s.tax_amount AS tax,
+        s.discount_amount AS discount, s.final_amount AS total,
+        s.paid_amount AS "paidAmount", s.return_amount AS "returnAmount",
+        s.invoice_details AS "invoiceDetails", line_data.items
+      FROM page s
+      LEFT JOIN staff employee ON employee.id = s.staff_id AND employee.tenant_id = s.tenant_id
+      CROSS JOIN LATERAL (
+        SELECT COALESCE(jsonb_agg(jsonb_build_object(
+          'invoiceItemId', item.id, 'originalItemId', item.original_item_id,
+          'productId', item.product_id, 'sku', COALESCE(item.invoice_item_details->>'sku', product.item_code),
+          'name', COALESCE(item.invoice_item_details->>'name', product.name),
+          'quantity', item.quantity, 'unitPrice', item.unit_price,
+          'discount', item.discount_amount, 'tax', item.tax_amount, 'lineTotal', item.line_total,
+          'isExchange', item.is_exchange, 'isReturned', item.is_returned
+        ) ORDER BY item.created_at, item.id), '[]') AS items
+        FROM sale_items item JOIN products product ON product.tenant_id = item.tenant_id AND product.id = item.product_id
+        WHERE item.tenant_id = $1 AND item.sale_id = s.id
+      ) line_data
+    )
+    SELECT (SELECT count(*)::int FROM sales WHERE tenant_id = $1 AND branch_id = $2 AND invoice_id IS NOT NULL) total,
+      COALESCE(jsonb_agg(to_jsonb(documents) - 'invoice_history_order' ORDER BY invoice_history_order), '[]') AS documents
+    FROM documents
+  `, [branchId, limit, (page - 1) * limit])
+  return { items: result.documents.map(mapInvoiceDocumentForPos), total: result.total, page, limit }
+}
+
+// Legacy history exposes current state, one row per POS-supplied saleNumber.
 export async function listSalesForPosPull(tenantId, { branchId, page = 1, limit = 100 } = {}) {
   if (!branchId) {
     throw syncHttpError(422, 'branchId is required', { code: SYNC_ERROR_CODES.BRANCH_REQUIRED })
@@ -1509,6 +1686,7 @@ async function fetchTenantBranchMeta(tenantId, branchId) {
         t.id AS "tenantId",
         t.name AS "tenantName",
         t.slug AS "tenantSlug",
+        t.company_prefix AS "companyPrefix",
         t.contact_numbers AS "contactNumbers",
         t.business_address AS "businessAddress",
         t.logo_url AS "logoUrl",
@@ -1572,6 +1750,7 @@ function buildCompanyPayload(meta, slipPolicies = []) {
 
   return {
     name: meta.tenantName,
+    companyPrefix: meta.companyPrefix,
     contactPhone: meta.contactNumbers || null,
     phone: meta.contactNumbers || null,
     address: meta.businessAddress || null,

@@ -1,3 +1,4 @@
+import { reportingSales, reportableLine, reportLineSign } from '../../../utils/salesReporting.sql.js'
 // All-branches view extras (dev notes, all-branches sections 3–6):
 // daily revenue per branch, top 5 / lowest 5 products split by branch, top 5 employees, leave requests waiting.
 // branchIds = null means every branch in the company.
@@ -5,7 +6,7 @@ import { tenantQuery } from '../../../config/db.js'
 import { listManagerLeaveRequests } from '../../branch-manager/leaves/leaves.model.js'
 import { topEmployees, toDateOnly } from './branch-detail.model.js'
 
-const COUNTED_STATUSES = ['completed', 'partial_refund']
+const COUNTED_STATUSES = ['completed', 'partial_refund', 'refunded']
 const TOP_PRODUCT_COUNT = 5
 const ATTENTION_LIMIT = 5
 
@@ -28,9 +29,9 @@ async function dailyByBranch(tenantId, { from, to, branchIds }) {
         s.sold_at::date::text AS day,
         s.branch_id AS "branchId",
         b.name AS "branchName",
-        count(s.id)::int AS "saleCount",
-        COALESCE(sum(s.final_amount), 0)::float8 AS revenue
-      FROM sales s
+        COALESCE(sum(s.report_sale_count), 0)::int AS "saleCount",
+        COALESCE(sum(s.report_net), 0)::float8 AS revenue
+      FROM ${reportingSales} s
       JOIN branches b ON b.id = s.branch_id AND b.tenant_id = s.tenant_id
       WHERE s.tenant_id = $1
         AND s.status = ANY($2::text[])
@@ -77,15 +78,15 @@ async function productsByBranch(tenantId, { from, to, branchIds }) {
         p.name AS "productName",
         s.branch_id AS "branchId",
         b.name AS "branchName",
-        sum(si.quantity)::float8 AS units,
-        sum(si.line_total)::float8 AS revenue
+        sum(${reportLineSign} * si.quantity)::float8 AS units,
+        sum(${reportLineSign} * si.line_total)::float8 AS revenue
       FROM sale_items si
       JOIN sales s ON s.id = si.sale_id AND s.tenant_id = si.tenant_id
       JOIN products p ON p.id = si.product_id AND p.tenant_id = si.tenant_id
       JOIN branches b ON b.id = s.branch_id AND b.tenant_id = s.tenant_id
       WHERE si.tenant_id = $1
-        AND si.is_exchange = false
         AND s.status = ANY($2::text[])
+        AND ${reportableLine}
         AND s.sold_at::date BETWEEN $3::date AND $4::date
         AND ($5::uuid[] IS NULL OR s.branch_id = ANY($5::uuid[]))
       GROUP BY p.id, p.name, s.branch_id, b.name
@@ -132,8 +133,12 @@ async function pendingLeaves(tenantId, branchIds) {
   const items = scoped
     .map((r) => ({
       id: r.id,
+      display_id: r.display_id,
+      status: r.status,
+      employee: r.employee,
       createdAt: r.createdAt,
       branchName: r.branchName,
+      branchLocation: r.branchLocation,
       managerName: r.managerName,
       managerImageUrl: r.managerImageUrl,
       startDate: toDateOnly(r.startDate),

@@ -44,6 +44,20 @@ app.use('/api/sync', syncLimiter, authMiddleware, syncRoutes)
 | `GET` | `/api/sync/events` | `sync:pull` | Audit list of stored `pos_sync_events` (not the product catalog). |
 | `GET` | `/api/sync/pull` | `sync:pull` | **Legacy.** Kept for compatibility. Today it delegates like `events` — **do not rewire** without an explicit ask. Prefer bootstrap + delta for catalog. |
 
+### Invoice document contract v2
+
+Bootstrap, delta, and push advertise `data.capabilities.invoiceDocumentVersion = 2`. Push may declare `invoiceContractVersion: 2` at the request level. The current Desktop also identifies v2 invoice events with `payload.documentKind`, so mixed batches can contain older events with a POS-supplied `saleNumber`.
+
+- A sale uses `eventType: "sale"` and `documentKind: "sale"`. A return uses `refund` and `return`. An exchange uses `sale` and `exchange` and sends replacement `lines` and a separate `returnedLines` array in one event.
+- Each document has its own `invoiceId`. A child supplies `originalInvoiceId` for the root sale and an `originalItemId` for each returned line. New sales always receive the next Web Sale ID. Children inherit that final number. The pushed `saleNumber` is provisional.
+- On HTTP 202, a successful result in `data.events` contains `clientEventId`, `invoiceId`, `saleId`, and final `saleNumber`. The same event, branch, device and body return the stored acknowledgment. A changed body or a colliding Invoice ID produces a permanent conflict in `data.rejected`.
+- If a child reaches Web before its sale, `ORIGINAL_INVOICE_PENDING` is retryable. The audit event reserves the submitted content. The invoice, stock movements, and acknowledgment commit together when the event succeeds.
+- `GET /api/sync/sales?branchId=…&invoiceContractVersion=2` returns v2 documents in acceptance order, with a stable line ID and original line ID where available. The original sale precedes its children across pages. `invoiceContractVersion=1` selects the legacy view. With no selector, a session that has successfully pushed a v2 event uses v2 history. Other sessions use legacy history by default. For restores on fully upgraded branches, Web can also default unversioned history to v2 using a comma-separated `POS_INVOICE_V2_HISTORY_BRANCHES` list of branch UUIDs.
+
+Deploy migration `070_pos_invoice_documents.sql` with the receiver, then verify the advertised capability before enabling `CLOUD_INVOICE_DOCUMENT_SYNC` on a Desktop pilot. A fresh session with no v2 push can opt into v2 history explicitly or use the branch setting. V2 history includes only documents with a cloud Invoice ID. Review legacy POS mappings before enabling the pilot for devices with queued children against older sales. Web cannot infer a previously assigned Desktop Invoice ID from a sequential number. The legacy Web refund operation handles legacy rows, and v2 adjustments use the child-document path.
+
+History carries the committed final Sale ID independently of the push response. The current Desktop applies invoice history during bootstrap and protects existing rows with pending outbox events. An already-pending Desktop invoice recovers a lost acknowledgment by retrying the original event.
+
 Query/body shapes are validated in `sync.validator.js` (Zod).
 
 ---

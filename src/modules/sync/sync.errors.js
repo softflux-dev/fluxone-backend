@@ -29,6 +29,11 @@ export const SYNC_ERROR_CODES = Object.freeze({
   SALE_VALIDATION_FAILED: 'SALE_VALIDATION_FAILED',
   REFUND_VALIDATION_FAILED: 'REFUND_VALIDATION_FAILED',
   REFUND_MISSING_INVOICE: 'REFUND_MISSING_INVOICE',
+  INVOICE_ID_CONFLICT: 'INVOICE_ID_CONFLICT',
+  CLIENT_EVENT_ID_CONFLICT: 'CLIENT_EVENT_ID_CONFLICT',
+  ORIGINAL_INVOICE_PENDING: 'ORIGINAL_INVOICE_PENDING',
+  ORIGINAL_INVOICE_INVALID: 'ORIGINAL_INVOICE_INVALID',
+  INVOICE_LINE_CONFLICT: 'INVOICE_LINE_CONFLICT',
   INSUFFICIENT_STOCK: 'INSUFFICIENT_STOCK',
   INSUFFICIENT_BRANCH_STOCK: 'INSUFFICIENT_BRANCH_STOCK',
   PRODUCT_INACTIVE: 'PRODUCT_INACTIVE',
@@ -52,6 +57,26 @@ export const SYNC_SKIP_CODES = Object.freeze({
 })
 
 const CODE_META = {
+  [SYNC_ERROR_CODES.INVOICE_ID_CONFLICT]: {
+    retryable: false,
+    hint: 'Reconcile the two issued invoices before retrying this transaction.',
+  },
+  [SYNC_ERROR_CODES.CLIENT_EVENT_ID_CONFLICT]: {
+    retryable: false,
+    hint: 'An event can be retried only with its original payload, branch and device.',
+  },
+  [SYNC_ERROR_CODES.ORIGINAL_INVOICE_PENDING]: {
+    retryable: true,
+    hint: 'Sync the original sale before retrying its adjustment.',
+  },
+  [SYNC_ERROR_CODES.ORIGINAL_INVOICE_INVALID]: {
+    retryable: false,
+    hint: 'Use the original sale’s Invoice ID for the parent reference.',
+  },
+  [SYNC_ERROR_CODES.INVOICE_LINE_CONFLICT]: {
+    retryable: false,
+    hint: 'Check which quantities are still eligible on the original invoice lines.',
+  },
   [SYNC_ERROR_CODES.VALIDATION_FAILED]: {
     retryable: false,
     hint: 'Fix request body/query fields to match the sync contract, then retry.',
@@ -239,6 +264,8 @@ export function buildPushEventContext(eventType, payload) {
   }
 
   if (eventType === 'sale' || eventType === 'refund') {
+    const invoiceId = typeof payload.invoiceId === 'string' && /^[A-Z0-9]{8}$/.test(payload.invoiceId)
+      ? payload.invoiceId : null
     const lines = payload.lines || payload.items
     const productIds = Array.isArray(lines)
       ? lines
@@ -248,7 +275,8 @@ export function buildPushEventContext(eventType, payload) {
       : []
     return {
       eventType,
-      saleNumber: payload.saleNumber ?? payload.invoiceId ?? null,
+      ...(invoiceId ? { invoiceId } : {}),
+      saleNumber: payload.saleNumber ?? (invoiceId ? null : payload.invoiceId) ?? null,
       lineCount: Array.isArray(lines) ? lines.length : 0,
       productIds,
       status: payload.status ?? null,

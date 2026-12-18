@@ -3,6 +3,7 @@ import { asyncHandler } from '../../middlewares/error.middleware.js'
 import { validate } from '../../middlewares/validate.middleware.js'
 import { authLimiter } from '../../middlewares/rateLimit.middleware.js'
 import { superAdminAuth } from './superAdmin.middleware.js'
+import { resolveWebRecordRequest } from '../../middlewares/webRecordIds.middleware.js'
 import * as c from './superAdmin.controller.js'
 import * as c2 from './requests.controller.js'
 import * as passwordReset from './passwordReset.controller.js'
@@ -18,7 +19,7 @@ router.post('/auth/verify-otp', recovery.verifyIp, validate(v.verifyOtpSchema), 
 router.post('/auth/reset-password', recovery.resetIp, validate(v.resetPasswordSchema), h(passwordReset.resetPassword))
 
 // Everything below needs a Super Admin session.
-router.use(superAdminAuth)
+router.use(superAdminAuth, resolveWebRecordRequest)
 router.post('/auth/logout', h(c.logout))
 router.get('/auth/me', h(c.me))
 
@@ -36,9 +37,9 @@ router.get('/events', c2.events)
 router.get('/dashboard', h(c.dashboard))
 router.get('/companies', validate(v.listCompaniesSchema), h(c.listCompanies))
 router.post('/companies', validate(v.createCompanySchema), h(c.createCompany))
-router.get('/companies/:id', validate(v.companyIdSchema), h(c.companyDetail))
+router.get('/companies/:id', validate(v.companyLookupSchema), h(c.companyDetail))
 router.patch('/companies/:id', validate(v.updateCompanySchema), h(c.updateCompany))
-router.get('/companies/:id/history', validate(v.companyIdSchema), h(c.companyHistory))
+router.get('/companies/:id/history', validate(v.companyLookupSchema), h(c.companyHistory))
 router.post('/companies/:id/block', validate(v.blockSchema), h(c.blockCompany))
 router.post('/companies/:id/unblock', validate(v.companyIdSchema), h(c.unblockCompany))
 router.post('/companies/:id/resend-invite', validate(v.companyIdSchema), h(c.resendInvite))

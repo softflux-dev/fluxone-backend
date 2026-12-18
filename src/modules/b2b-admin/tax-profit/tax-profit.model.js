@@ -1,3 +1,4 @@
+import { reportStatuses, reportableLine, reportLineSign } from '../../../utils/salesReporting.sql.js'
 import { tenantClientQuery, tenantQuery, withTransaction } from '../../../config/db.js'
 import {
   actualMarginAmount,
@@ -59,6 +60,7 @@ function mapProductRow(row) {
     profitPercent: baseCost > 0 ? Math.round((profitAmount / baseCost) * 10000) / 100 : 0,
     unitsSold,
     totalRevenue,
+    totalTax: Number(row.totalTax) || 0,
     totalProfit: Math.round((totalRevenue - unitsSold * baseCost) * 100) / 100,
     finalPrice,
     status: row.status || 'open',
@@ -127,6 +129,7 @@ export async function listTaxProfitProducts(tenantId, filters = {}) {
         COALESCE(tax.tax_percent, 0) AS "taxPct",
         COALESCE(sales.units, 0) AS "unitsSold",
         COALESCE(sales.revenue, 0) AS "totalRevenue",
+        COALESCE(sales.tax, 0) AS "totalTax",
         count(*) OVER()::int AS "_total"
       FROM products p
       LEFT JOIN products parent
@@ -142,13 +145,15 @@ export async function listTaxProfitProducts(tenantId, filters = {}) {
         WHERE pt.tenant_id = p.tenant_id AND pt.product_id = p.id
       ) tax ON true
       LEFT JOIN LATERAL (
-        SELECT COALESCE(sum(si.quantity), 0)::numeric AS units,
-               COALESCE(sum(si.line_total), 0)::numeric AS revenue
+        SELECT COALESCE(sum(${reportLineSign} * si.quantity), 0)::numeric AS units,
+               COALESCE(sum(${reportLineSign} * si.line_total), 0)::numeric AS revenue,
+               COALESCE(sum(${reportLineSign} * si.tax_amount), 0)::numeric AS tax
         FROM sale_items si
         JOIN sales s ON s.id = si.sale_id AND s.tenant_id = si.tenant_id
         WHERE si.tenant_id = p.tenant_id
           AND si.product_id = p.id
-          AND s.status IN ('completed', 'partial_refund')
+          AND s.status IN ${reportStatuses}
+          AND ${reportableLine}
           AND ($9::date IS NULL OR s.sold_at >= $9::date)
           AND ($10::date IS NULL OR s.sold_at < ($10::date + 1))
       ) sales ON true

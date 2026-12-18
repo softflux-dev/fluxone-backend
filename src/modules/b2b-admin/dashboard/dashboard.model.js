@@ -1,3 +1,4 @@
+import { reportingSales, reportStatuses, reportableLine, reportLineSign } from '../../../utils/salesReporting.sql.js'
 import { tenantQuery } from '../../../config/db.js'
 import { DEFAULT_CURRENCY, formatMoney, normalizeCurrency } from '../../../utils/currency.util.js'
 import { convertAmount } from '../../../utils/fx.util.js'
@@ -90,13 +91,13 @@ async function salesNet(tenantId, { from, to, branchIds, ratesToPkr, targetCurre
     `
       SELECT
         COALESCE(currency, 'PKR') AS currency,
-        count(*)::int AS "saleCount",
-        COALESCE(sum(final_amount), 0)::float8 AS revenue,
-        COALESCE(sum(final_amount - CASE WHEN status = 'partial_refund' THEN return_amount ELSE 0 END), 0)::float8 AS earning,
-        COALESCE(sum(CASE WHEN status = 'partial_refund' THEN return_amount ELSE 0 END), 0)::float8 AS "returnAmount"
-      FROM sales
+        COALESCE(sum(report_sale_count), 0)::int AS "saleCount",
+        COALESCE(sum(report_gross), 0)::float8 AS revenue,
+        COALESCE(sum(report_net), 0)::float8 AS earning,
+        COALESCE(sum(report_refund), 0)::float8 AS "returnAmount"
+      FROM ${reportingSales} s
       WHERE tenant_id = $1
-        AND status IN ('completed', 'partial_refund')
+        AND status IN ${reportStatuses}
         AND ($2::date IS NULL OR sold_at::date >= $2::date)
         AND ($3::date IS NULL OR sold_at::date <= $3::date)
         AND ($4::uuid[] IS NULL OR branch_id = ANY($4::uuid[]))
@@ -123,10 +124,10 @@ export async function salesProfit(tenantId, { from, to, branchIds }) {
     tenantId,
     `
       SELECT
-        COALESCE(sum(si.line_total), 0)::float8 AS revenue,
+        COALESCE(sum(${reportLineSign} * si.line_total), 0)::float8 AS revenue,
         COALESCE(
           sum(
-            si.line_total - (si.quantity * COALESCE(si.unit_cost, p.purchase_price, 0))
+            ${reportLineSign} * (si.line_total - (si.quantity * COALESCE(si.unit_cost, p.purchase_price, 0)))
           ),
           0
         )::float8 AS profit
@@ -134,8 +135,8 @@ export async function salesProfit(tenantId, { from, to, branchIds }) {
       JOIN sales s ON s.id = si.sale_id AND s.tenant_id = si.tenant_id
       JOIN products p ON p.id = si.product_id AND p.tenant_id = si.tenant_id
       WHERE si.tenant_id = $1
-        AND s.status IN ('completed', 'partial_refund')
-        AND si.is_exchange = false
+        AND s.status IN ${reportStatuses}
+        AND ${reportableLine}
         AND ($2::date IS NULL OR s.sold_at::date >= $2::date)
         AND ($3::date IS NULL OR s.sold_at::date <= $3::date)
         AND ($4::uuid[] IS NULL OR s.branch_id = ANY($4::uuid[]))
@@ -262,12 +263,12 @@ async function monthlyBranchSeries(tenantId, { from, to, branchIds }) {
         extract(month FROM s.sold_at)::int AS "monthIndex",
         s.branch_id AS "branchId",
         b.name AS "branchName",
-        COALESCE(sum(s.final_amount), 0)::float8 AS revenue,
-        COALESCE(sum(s.final_amount - CASE WHEN s.status = 'partial_refund' THEN s.return_amount ELSE 0 END), 0)::float8 AS earning
-      FROM sales s
+        COALESCE(sum(s.report_net), 0)::float8 AS revenue,
+        COALESCE(sum(s.report_net), 0)::float8 AS earning
+      FROM ${reportingSales} s
       JOIN branches b ON b.id = s.branch_id AND b.tenant_id = s.tenant_id
       WHERE s.tenant_id = $1
-        AND s.status IN ('completed', 'partial_refund')
+        AND s.status IN ${reportStatuses}
         AND s.sold_at::date >= $2::date
         AND s.sold_at::date <= $3::date
         AND ($4::uuid[] IS NULL OR s.branch_id = ANY($4::uuid[]))
@@ -285,15 +286,15 @@ async function monthlyBranchSeries(tenantId, { from, to, branchIds }) {
         extract(month FROM s.sold_at)::int AS "monthIndex",
         s.branch_id AS "branchId",
         COALESCE(
-          sum(si.line_total - (si.quantity * COALESCE(si.unit_cost, p.purchase_price, 0))),
+          sum(${reportLineSign} * (si.line_total - (si.quantity * COALESCE(si.unit_cost, p.purchase_price, 0)))),
           0
         )::float8 AS profit
       FROM sale_items si
       JOIN sales s ON s.id = si.sale_id AND s.tenant_id = si.tenant_id
       JOIN products p ON p.id = si.product_id AND p.tenant_id = si.tenant_id
       WHERE si.tenant_id = $1
-        AND s.status IN ('completed', 'partial_refund')
-        AND si.is_exchange = false
+        AND s.status IN ${reportStatuses}
+        AND ${reportableLine}
         AND s.sold_at::date >= $2::date
         AND s.sold_at::date <= $3::date
         AND ($4::uuid[] IS NULL OR s.branch_id = ANY($4::uuid[]))
