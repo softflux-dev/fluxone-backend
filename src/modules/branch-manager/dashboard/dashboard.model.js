@@ -917,8 +917,46 @@ export async function getFullBranchDashboard(tenantId, filters = {}) {
       })),
       staff,
       inventory: inventoryRes.rows || [],
+      stockHealth: (await q(BRANCH_STOCK_HEALTH_SQL, [tid, scope.branchId])).rows[0],
     }
   })
+}
+
+// Branch Manager's approval and stock tiles (proposal section 3).
+// Stock counts use branch_inventory for this branch; requests and POs are scoped to it.
+const BRANCH_STOCK_HEALTH_SQL = `
+      SELECT
+        (
+          SELECT count(*)::int FROM branch_inventory bi
+          WHERE bi.tenant_id = $1 AND COALESCE(bi.quantity, 0) <= 0
+            AND ($2::uuid IS NULL OR bi.branch_id = $2)
+        ) AS "outOfStock",
+        (
+          SELECT count(*)::int FROM branch_inventory bi
+          JOIN products p ON p.id = bi.product_id AND p.tenant_id = bi.tenant_id
+          WHERE bi.tenant_id = $1 AND bi.quantity > 0 AND bi.quantity <= p.reorder_point
+            AND ($2::uuid IS NULL OR bi.branch_id = $2)
+        ) AS "lowStock",
+        (
+          SELECT count(*)::int FROM purchase_orders
+          WHERE tenant_id = $1 AND status = 'pending'
+            AND ($2::uuid IS NULL OR branch_id = $2)
+        ) AS "purchaseOrdersAwaitingApproval",
+        (
+          SELECT count(*)::int FROM stock_requests
+          WHERE tenant_id = $1 AND status = 'open'
+            AND ($2::uuid IS NULL OR branch_id = $2)
+        ) AS "openStockRequests",
+        (
+          SELECT EXTRACT(EPOCH FROM (now() - min(created_at)))::bigint FROM stock_requests
+          WHERE tenant_id = $1 AND status = 'open'
+            AND ($2::uuid IS NULL OR branch_id = $2)
+        ) AS "oldestOpenRequestAgeSeconds"
+`
+
+export async function getBranchStockHealth(tenantId, branchId) {
+  const { rows } = await tenantQuery(tenantId, BRANCH_STOCK_HEALTH_SQL, [branchId || null])
+  return rows[0]
 }
 
 export async function buildBranchReport(tenantId, filters = {}) {
