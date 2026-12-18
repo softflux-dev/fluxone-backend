@@ -9,6 +9,7 @@ import { pool } from './config/db.js'
 // Redis before rate-limit middleware so REDIS_URL client exists at store create
 import './config/redis.js'
 import { authMiddleware } from './middlewares/auth.middleware.js'
+import { resolveWebRecordRequest, webRecordResponses } from './middlewares/webRecordIds.middleware.js'
 import { errorMiddleware, notFoundMiddleware } from './middlewares/error.middleware.js'
 import {
   authLimiter,
@@ -71,6 +72,7 @@ app.use(express.urlencoded({ extended: true, limit: '2mb' }))
 app.use(morgan(isProd ? 'combined' : 'dev'))
 app.use('/uploads', express.static(localUploadsDir))
 app.use(globalLimiter)
+app.use(webRecordResponses)
 
 app.get('/api/health', async (_req, res) => {
   try {
@@ -82,12 +84,12 @@ app.get('/api/health', async (_req, res) => {
 })
 
 app.use('/api/auth', authLimiter, authRoutes)
-app.use('/api/inventory', inventoryLimiter, authMiddleware, inventoryRoutes)
-app.use('/api/branch', branchLimiter, authMiddleware, branchRoutes)
+app.use('/api/inventory', inventoryLimiter, authMiddleware, resolveWebRecordRequest, inventoryRoutes)
+app.use('/api/branch', branchLimiter, authMiddleware, resolveWebRecordRequest, branchRoutes)
 app.use('/api/sync', syncLimiter, authMiddleware, syncRoutes)
-app.use('/api/admin', adminLimiter, authMiddleware, adminRoutes)
+app.use('/api/admin', adminLimiter, authMiddleware, resolveWebRecordRequest, adminRoutes)
 app.use('/api/super-admin', adminLimiter, superAdminRoutes)
-app.use('/api/notifications', notificationsLimiter, authMiddleware, notificationsRoutes)
+app.use('/api/notifications', notificationsLimiter, authMiddleware, resolveWebRecordRequest, notificationsRoutes)
 
 app.use(notFoundMiddleware)
 app.use(errorMiddleware)

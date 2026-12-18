@@ -248,7 +248,6 @@ export async function getProductDetail(tenantId, id, { branchId = null } = {}) {
       SELECT
         p.id,
         p.name,
-        p.item_code AS "itemCode",
         p.display_id AS "display_id",
         p.barcode,
         p.type,
@@ -317,7 +316,6 @@ export async function getProductDetail(tenantId, id, { branchId = null } = {}) {
         bi.item_id AS "itemId",
         bi.quantity,
         cp.name AS "itemName",
-        cp.item_code AS "itemCode",
         cp.display_id AS "display_id",
         cp.scale AS "itemScale",
         cp.quantity AS "itemStock",
@@ -344,7 +342,6 @@ export async function getProductDetail(tenantId, id, { branchId = null } = {}) {
         SELECT
           c.id,
           c.name,
-          c.item_code AS "itemCode",
           c.display_id AS "display_id",
           c.barcode,
           c.type,

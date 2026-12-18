@@ -1,4 +1,5 @@
 import { error } from '../utils/response.util.js'
+import { resolveWebRecordForm } from './webRecordIds.middleware.js'
 
 // Drop body/query/params prefix so UI shows e.g. `categoryId: Invalid uuid`.
 function formatIssue(issue) {
@@ -11,7 +12,8 @@ function formatIssue(issue) {
 }
 
 export function validate(schema) {
-  return (req, res, next) => {
+  return async (req, res, next) => {
+    await resolveWebRecordForm(req)
     const parsed = schema.safeParse({
       body: req.body,
       query: req.query,

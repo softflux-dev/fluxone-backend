@@ -66,6 +66,7 @@ export const setAdminEmail = (id, email) => query(`UPDATE super_admins SET email
 // CCC-PPP-NNNNN format as every other record. The 3-letter code comes from the company name and never changes.
 const TENANTS = 'tenants'
 const REF_SQL = 't.display_id'
+const companyLookupColumn = (id) => id.includes('-CMP-') ? REF_SQL : 't.id'
 
 // Company Admin = the tenant's oldest b2b_admin user (role_id 3).
 const COMPANY_SELECT = `
@@ -96,7 +97,7 @@ export function mapCompany(r) {
 }
 
 export async function getCompany(id, run = query) {
-  const { rows } = await run(`${COMPANY_SELECT} WHERE t.id = $1`, [id])
+  const { rows } = await run(`${COMPANY_SELECT} WHERE ${companyLookupColumn(id)} = $1`, [id])
   return mapCompany(rows[0])
 }
 
@@ -134,11 +135,14 @@ export async function logAudit(run, tenantId, action, actorRole, notes = '', met
   await run(`INSERT INTO tenant_audit_log (tenant_id, action, actor_role, notes, meta) VALUES ($1,$2,$3,$4,$5)`, [tenantId, action, actorRole, notes, meta])
 }
 
-export async function listHistory(tenantId) {
+export async function listHistory(id) {
   const { rows } = await query(
-    `SELECT id::text, created_at AS "at", action, actor_role AS "by", COALESCE(notes, '') AS notes
-       FROM tenant_audit_log WHERE tenant_id = $1 ORDER BY created_at DESC, id DESC LIMIT 500`,
-    [tenantId],
+    `SELECT h.id::text, h.created_at AS "at", h.action, h.actor_role AS "by", COALESCE(h.notes, '') AS notes
+       FROM tenant_audit_log h
+       JOIN tenants t ON t.id = h.tenant_id
+      WHERE ${companyLookupColumn(id)} = $1
+      ORDER BY h.created_at DESC, h.id DESC LIMIT 500`,
+    [id],
   )
   return rows
 }

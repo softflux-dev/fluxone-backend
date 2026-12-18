@@ -58,6 +58,7 @@ const list = await call('GET', '/super-admin/companies?q=ayesha&page=1&limit=8',
 ok(list.d.items.length === 1 && list.d.stats.all >= 1 && list.d.pagination.total === 1, 'search by admin name ' + JSON.stringify(list.d?.pagination))
 ok((await call('GET', '/super-admin/companies?status=blocked', null, T)).d.items.length === 0, 'blocked filter empty')
 ok((await call('GET', `/super-admin/companies/${id}`, null, T)).d.name === 'Acme Traders', 'detail')
+ok((await call('GET', `/super-admin/companies/${C.d?.ref}`, null, T)).d?.id === id, 'detail by company ref')
 ok((await call('GET', '/super-admin/companies/not-a-uuid', null, T)).s === 422, 'bad id 422')
 const dash = await call('GET', '/super-admin/dashboard', null, T)
 ok(dash.d.total >= 1 && dash.d.recent.length >= 1, 'dashboard')
@@ -89,6 +90,8 @@ ok((await call('POST', '/auth/login', { id: 'ayesha.k@acme.example', password: '
 
 group('history (role only, no names)')
 const H = (await call('GET', `/super-admin/companies/${id}/history`, null, T)).d
+const historyByRef = await call('GET', `/super-admin/companies/${C.d.ref}/history`, null, T)
+ok(historyByRef.s === 200 && JSON.stringify(historyByRef.d) === JSON.stringify(H), 'history by company ref matches UUID')
 const actions = H.map((h) => h.action)
 for (const a of ['Account Created', 'Set-Password Link Resent', 'Details Updated', 'Account Blocked', 'Account Unblocked']) ok(actions.includes(a), 'history has ' + a)
 ok(H.every((h) => ['super_admin', 'company_admin'].includes(h.by)), 'actor is a role, not a name')

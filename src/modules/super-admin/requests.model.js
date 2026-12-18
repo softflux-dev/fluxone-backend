@@ -3,7 +3,7 @@ import { query } from '../../config/db.js'
 const SELECT = `
   SELECT r.id, 'REQ-' || upper(left(r.id::text, 6)) AS ref, r.user_id AS "userId", r.status, r.fields, r.email_verified AS "emailVerified", r.reject_reason AS "rejectReason",
          r.created_at AS "submittedAt", r.decided_at AS "decidedAt",
-         t.id AS "companyId", t.name AS "companyName", u.full_name AS "adminName", u.email AS "adminEmail"
+         t.id AS "companyId", t.display_id AS "companyRef", t.name AS "companyName", u.full_name AS "adminName", u.email AS "adminEmail"
     FROM profile_change_requests r
     JOIN tenants t ON t.id = r.tenant_id
     JOIN users u ON u.id = r.user_id`
@@ -11,7 +11,12 @@ const SELECT = `
 export async function listRequests({ status, q, from, to, limit, offset }) {
   const where = []; const p = []
   if (status) { p.push(status); where.push(`r.status = $${p.length}`) }
-  if (q) { p.push(`%${q.replace(/[%_\\]/g, (c) => `\\${c}`)}%`); where.push(`(t.name ILIKE $${p.length} OR u.full_name ILIKE $${p.length} OR r.id::text ILIKE $${p.length})`) }
+  if (q) {
+    p.push(`%${q.replace(/[%_\\]/g, (c) => `\\${c}`)}%`)
+    const search = `$${p.length}`
+    where.push(`(t.name ILIKE ${search} OR u.full_name ILIKE ${search} OR r.id::text ILIKE ${search}
+      OR EXISTS (SELECT 1 FROM web_record_identifiers w WHERE w.record_id = r.id AND w.display_id ILIKE ${search}))`)
+  }
   if (from) { p.push(from); where.push(`r.created_at::date >= $${p.length}::date`) }
   if (to) { p.push(to); where.push(`r.created_at::date <= $${p.length}::date`) }
   const w = where.length ? `WHERE ${where.join(' AND ')}` : ''
