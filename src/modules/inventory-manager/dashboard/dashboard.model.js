@@ -33,16 +33,17 @@ export async function getOverviewKpis(tenantId, { branchId = null } = {}) {
           FROM products
           WHERE tenant_id = $1
             AND status = 'active'
+            AND type IS DISTINCT FROM 'variant'
             AND ($2::uuid IS NULL OR branch_id = $2)
         ) AS "totalItems",
         (
           SELECT count(*)::int FROM products
-          WHERE tenant_id = $1 AND status = 'active' AND quantity <= 0
+          WHERE tenant_id = $1 AND status = 'active' AND type IS DISTINCT FROM 'variant' AND quantity <= 0
             AND ($2::uuid IS NULL OR branch_id = $2)
         ) AS "outOfStock",
         (
           SELECT count(*)::int FROM products
-          WHERE tenant_id = $1 AND status = 'active' AND quantity > 0
+          WHERE tenant_id = $1 AND status = 'active' AND type IS DISTINCT FROM 'variant' AND quantity > 0
             AND quantity <= reorder_point
             AND ($2::uuid IS NULL OR branch_id = $2)
         ) AS "lowStock",
@@ -60,7 +61,7 @@ export async function getOverviewKpis(tenantId, { branchId = null } = {}) {
         ) AS "purchaseOrdersAwaitingApproval",
         (
           SELECT count(*)::int FROM products
-          WHERE tenant_id = $1 AND status = 'active' AND daily_price_change = true
+          WHERE tenant_id = $1 AND status = 'active' AND type IS DISTINCT FROM 'variant' AND daily_price_change = true
             AND (daily_price_updated_on IS NULL OR daily_price_updated_on < CURRENT_DATE)
             AND ($2::uuid IS NULL OR branch_id = $2)
         ) AS "priceReviewsPending"
@@ -86,13 +87,14 @@ export async function listStockAlerts(tenantId, { page = 1, limit = 8, branchId 
           p.name,
           p.display_id AS "productDisplayId",
           p.quantity AS "remainingNumber",
-          CASE WHEN p.quantity <= 0 THEN 'red' ELSE 'yellow' END AS status,
+          CASE WHEN p.quantity <= 0 THEN 'out' ELSE 'low' END AS status,
           CASE WHEN p.quantity <= 0 THEN 0 ELSE 1 END AS severity_rank,
           'stock' AS source,
           NULL::timestamptz AS "createdAt"
         FROM products p
         WHERE p.tenant_id = $1
           AND p.status = 'active'
+          AND p.type IS DISTINCT FROM 'variant'
           AND ($2::uuid IS NULL OR p.branch_id = $2)
           AND (p.quantity <= 0 OR p.quantity <= p.reorder_point)
       ),
@@ -103,9 +105,9 @@ export async function listStockAlerts(tenantId, { page = 1, limit = 8, branchId 
           p.display_id AS "productDisplayId",
           sr.remaining_quantity AS "remainingNumber",
           CASE
-            WHEN p.quantity <= 0 THEN 'red'
-            WHEN p.quantity <= p.reorder_point THEN 'yellow'
-            ELSE 'green'
+            WHEN p.quantity <= 0 THEN 'out'
+            WHEN p.quantity <= p.reorder_point THEN 'low'
+            ELSE 'in'
           END AS status,
           CASE WHEN p.quantity <= 0 THEN 0 ELSE 2 END AS severity_rank,
           'branch_request' AS source,

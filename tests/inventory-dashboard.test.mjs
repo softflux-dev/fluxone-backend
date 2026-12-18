@@ -36,12 +36,12 @@ test('alerts: status comes from products stock, not from branch request quantity
   try {
     const res = await listStockAlerts(TENANT, { branchId: s.branchId, limit: 50 })
     const byName = Object.fromEntries(res.items.map((i) => [i.name + ':' + i.source, i]))
-    assert.equal(byName['Out item:stock'].status, 'red')
-    assert.equal(byName['Low item:stock'].status, 'yellow')
+    assert.equal(byName['Out item:stock'].status, 'out')
+    assert.equal(byName['Low item:stock'].status, 'low')
     assert.equal(byName['OK item:stock'], undefined, 'healthy product must not appear as a stock alert')
     const req = byName['OK item:branch_request']
     assert.ok(req, 'open branch request is listed')
-    assert.equal(req.status, 'green', 'request of 30 on 50 on hand must not be red or yellow')
+    assert.equal(req.status, 'in', 'request of 30 on 50 on hand must not be out or low')
     assert.equal(Number(req.remainingNumber), 30)
   } finally { await cleanup(s) }
 })
@@ -78,3 +78,45 @@ test('branch stock health: out/low from branch_inventory, open requests and olde
 })
 
 after(async () => { await pool.end() })
+
+test('single IM dashboard endpoint returns kpis, alert page and stock graph in one payload', async () => {
+  const { dashboard } = await import('../src/modules/inventory-manager/dashboard/dashboard.controller.js')
+  const s = await setup()
+  try {
+    const out = {}
+    const res = {
+      status() { return this },
+      json(body) { out.body = body; return this },
+    }
+    const req = {
+      tenantId: TENANT,
+      user: { role: 'b2b_admin', branchId: null },
+      query: {},
+      validated: { query: { page: 1, limit: 8 } },
+    }
+    await dashboard(req, res)
+    const { kpis, alerts, stockGraph } = out.body.data
+    assert.equal(kpis.outOfStock >= 1, true)
+    assert.equal(kpis.openBranchRequests >= 1, true)
+    assert.ok(Array.isArray(alerts.items) && alerts.pagination)
+    assert.ok(Array.isArray(stockGraph))
+  } finally { await cleanup(s) }
+})
+
+test('variant parent (no own stock) is not counted as out of stock or listed as an alert', async () => {
+  const s = await setup()
+  const { rows } = await pool.query(
+    `INSERT INTO products (tenant_id, type, item_code, name, scale, barcode, branch_id, quantity, reorder_point, purchase_price, selling_price, status)
+     VALUES ($1, 'variant', $2, 'Variant parent', 'pcs', $3, $4, 0, 0, 0, 0, 'active') RETURNING id`,
+    [TENANT, `D-${rnd()}`, `D-${rnd()}`, s.branchId])
+  const parentId = rows[0].id
+  try {
+    const k = await getOverviewKpis(TENANT, { branchId: s.branchId })
+    assert.equal(k.outOfStock, 1, 'only the real out-of-stock item counts')
+    const res = await listStockAlerts(TENANT, { branchId: s.branchId, limit: 50 })
+    assert.equal(res.items.some((i) => i.name === 'Variant parent'), false)
+  } finally {
+    await pool.query('DELETE FROM products WHERE id = $1', [parentId])
+    await cleanup(s)
+  }
+})

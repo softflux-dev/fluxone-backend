@@ -535,12 +535,12 @@ async function getDashboardInventory(tenantId, branchId) {
     `
       SELECT
         p.name,
-        COALESCE(bi.quantity, 0)::int AS stock,
+        COALESCE(bi.quantity, 0)::float8 AS stock,
         GREATEST(
           COALESCE(bi.quantity, 0),
           COALESCE(p.reorder_point, 10) * 4,
           1
-        )::int AS capacity,
+        )::float8 AS capacity,
         CASE
           WHEN COALESCE(bi.quantity, 0) <= 0 THEN 'critical'
           WHEN COALESCE(bi.quantity, 0) <= p.reorder_point THEN 'low'
@@ -567,7 +567,7 @@ async function getDashboardProducts(tenantId, { from, to, branchId }) {
       SELECT
         p.id,
         p.name,
-        sum(si.quantity)::int AS units,
+        sum(si.quantity)::float8 AS units,
         sum(si.line_total)::numeric AS sales
       FROM sale_items si
       JOIN sales s ON s.id = si.sale_id AND s.tenant_id = si.tenant_id
@@ -681,7 +681,7 @@ export async function getFullBranchDashboard(tenantId, filters = {}) {
       SELECT
         p.id,
         p.name,
-        sum(si.quantity)::int AS units,
+        sum(si.quantity)::float8 AS units,
         sum(si.line_total)::numeric AS sales
       FROM sale_items si
       JOIN sales s ON s.id = si.sale_id AND s.tenant_id = si.tenant_id
@@ -761,12 +761,12 @@ export async function getFullBranchDashboard(tenantId, filters = {}) {
     const inventorySql = `
       SELECT
         p.name,
-        COALESCE(bi.quantity, 0)::int AS stock,
+        COALESCE(bi.quantity, 0)::float8 AS stock,
         GREATEST(
           COALESCE(bi.quantity, 0),
           COALESCE(p.reorder_point, 10) * 4,
           1
-        )::int AS capacity,
+        )::float8 AS capacity,
         CASE
           WHEN COALESCE(bi.quantity, 0) <= 0 THEN 'critical'
           WHEN COALESCE(bi.quantity, 0) <= p.reorder_point THEN 'low'
