@@ -1,3 +1,4 @@
+import { reportingSales, reportStatuses, reportableLine, reportLineSign } from '../../../utils/salesReporting.sql.js'
 import { pool, requireTenantId, tenantQuery } from '../../../config/db.js'
 import { LATEST_EVALUATION_SCORE_SQL } from '../performance/performance.model.js'
 
@@ -79,16 +80,17 @@ async function salesTotals(tenantId, { from, to, branchId }) {
     tenantId,
     `
       SELECT
-        count(*)::int AS "saleCount",
-        COALESCE(sum(final_amount), 0)::numeric AS "totalSales",
-        COALESCE(sum(final_amount - return_amount), 0)::numeric AS "netSales",
-        COALESCE(sum(return_amount), 0)::numeric AS "totalReturns",
-        COALESCE(sum(discount_amount), 0)::numeric AS "totalDiscount",
-        COALESCE(sum(tax_amount), 0)::numeric AS "totalTax",
-        COALESCE(sum(paid_amount), 0)::numeric AS "totalPaid"
-      FROM sales
+        COALESCE(sum(report_sale_count), 0)::int AS "saleCount",
+        COALESCE(sum(report_gross), 0)::numeric AS "totalSales",
+        COALESCE(sum(report_net), 0)::numeric AS "netSales",
+        COALESCE(sum(report_refund), 0)::numeric AS "totalReturns",
+        COALESCE(sum(report_exchange_credit), 0)::numeric AS "exchangeCredit",
+        COALESCE(sum(report_discount), 0)::numeric AS "totalDiscount",
+        COALESCE(sum(report_tax), 0)::numeric AS "totalTax",
+        COALESCE(sum(report_tender), 0)::numeric AS "totalPaid"
+      FROM ${reportingSales} s
       WHERE tenant_id = $1
-        AND status IN ('completed', 'partial_refund')
+        AND status IN ${reportStatuses}
         AND ($2::date IS NULL OR sold_at::date >= $2::date)
         AND ($3::date IS NULL OR sold_at::date <= $3::date)
         AND ($4::uuid IS NULL OR branch_id = $4)
@@ -102,11 +104,12 @@ async function itemsSoldTotal(tenantId, { from, to, branchId }) {
   const { rows } = await tenantQuery(
     tenantId,
     `
-      SELECT COALESCE(sum(si.quantity), 0)::numeric AS "itemsSold"
+      SELECT COALESCE(sum(${reportLineSign} * si.quantity), 0)::numeric AS "itemsSold"
       FROM sale_items si
       JOIN sales s ON s.id = si.sale_id AND s.tenant_id = si.tenant_id
       WHERE si.tenant_id = $1
-        AND s.status IN ('completed', 'partial_refund')
+        AND s.status IN ${reportStatuses}
+        AND ${reportableLine}
         AND ($2::date IS NULL OR s.sold_at::date >= $2::date)
         AND ($3::date IS NULL OR s.sold_at::date <= $3::date)
         AND ($4::uuid IS NULL OR s.branch_id = $4)
@@ -123,14 +126,14 @@ async function productExtremes(tenantId, { from, to, branchId }) {
       SELECT
         p.id AS "productId",
         p.name AS "productName",
-        sum(si.quantity)::numeric AS quantity,
-        sum(si.line_total)::numeric AS revenue
+        sum(${reportLineSign} * si.quantity)::numeric AS quantity,
+        sum(${reportLineSign} * si.line_total)::numeric AS revenue
       FROM sale_items si
       JOIN sales s ON s.id = si.sale_id AND s.tenant_id = si.tenant_id
       JOIN products p ON p.id = si.product_id AND p.tenant_id = si.tenant_id
       WHERE si.tenant_id = $1
-        AND s.status IN ('completed', 'partial_refund')
-        AND si.is_exchange = false
+        AND s.status IN ${reportStatuses}
+        AND ${reportableLine}
         AND ($2::date IS NULL OR s.sold_at::date >= $2::date)
         AND ($3::date IS NULL OR s.sold_at::date <= $3::date)
         AND ($4::uuid IS NULL OR s.branch_id = $4)
@@ -156,11 +159,11 @@ async function peakHours(tenantId, { from, to, branchId }) {
     `
       SELECT
         extract(hour FROM sold_at)::int AS hour,
-        count(*)::int AS "saleCount",
-        COALESCE(sum(final_amount), 0)::numeric AS revenue
-      FROM sales
+        COALESCE(sum(report_sale_count), 0)::int AS "saleCount",
+        COALESCE(sum(report_net), 0)::numeric AS revenue
+      FROM ${reportingSales} s
       WHERE tenant_id = $1
-        AND status IN ('completed', 'partial_refund')
+        AND status IN ${reportStatuses}
         AND ($2::date IS NULL OR sold_at::date >= $2::date)
         AND ($3::date IS NULL OR sold_at::date <= $3::date)
         AND ($4::uuid IS NULL OR branch_id = $4)
@@ -195,16 +198,16 @@ async function counterBreakdown(tenantId, { from, to, branchId }) {
           NULLIF(TRIM(hw.code), ''),
           'Unassigned till'
         ) AS "counterName",
-        count(s.id)::int AS "saleCount",
-        COALESCE(sum(s.final_amount), 0)::numeric AS revenue
-      FROM sales s
+        COALESCE(sum(s.report_sale_count), 0)::int AS "saleCount",
+        COALESCE(sum(s.report_net), 0)::numeric AS revenue
+      FROM ${reportingSales} s
       LEFT JOIN pos_counters c ON c.id = s.counter_id AND c.tenant_id = s.tenant_id
       LEFT JOIN staff st ON st.id = s.staff_id AND st.tenant_id = s.tenant_id
       LEFT JOIN branch_hardware hw
         ON hw.tenant_id = s.tenant_id
        AND hw.id::text = NULLIF(TRIM(st.hardware_device_id), '')
       WHERE s.tenant_id = $1
-        AND s.status IN ('completed', 'partial_refund')
+        AND s.status IN ${reportStatuses}
         AND ($2::date IS NULL OR s.sold_at::date >= $2::date)
         AND ($3::date IS NULL OR s.sold_at::date <= $3::date)
         AND ($4::uuid IS NULL OR s.branch_id = $4)
@@ -233,6 +236,7 @@ export async function getBranchOverview(tenantId, filters = {}) {
       totalSales: Number(totals.totalSales),
       netSales: Number(totals.netSales),
       totalReturns: Number(totals.totalReturns),
+      exchangeCredit: Number(totals.exchangeCredit),
       totalDiscount: Number(totals.totalDiscount),
       totalTax: Number(totals.totalTax),
       totalPaid: Number(totals.totalPaid),
@@ -259,11 +263,11 @@ export async function getSalesGraphData(tenantId, filters = {}) {
       `
         SELECT
           extract(hour FROM sold_at)::int AS hour,
-          count(*)::int AS "saleCount",
-          COALESCE(sum(final_amount), 0)::numeric AS revenue
-        FROM sales
+          COALESCE(sum(report_sale_count), 0)::int AS "saleCount",
+          COALESCE(sum(report_net), 0)::numeric AS revenue
+        FROM ${reportingSales} s
         WHERE tenant_id = $1
-          AND status IN ('completed', 'partial_refund')
+          AND status IN ${reportStatuses}
           AND ($2::date IS NULL OR sold_at::date >= $2::date)
           AND ($3::date IS NULL OR sold_at::date <= $3::date)
           AND ($4::uuid IS NULL OR branch_id = $4)
@@ -278,13 +282,14 @@ export async function getSalesGraphData(tenantId, filters = {}) {
         SELECT
           p.id AS "productId",
           p.name AS "productName",
-          sum(si.quantity)::numeric AS quantity,
-          sum(si.line_total)::numeric AS revenue
+          sum(${reportLineSign} * si.quantity)::numeric AS quantity,
+          sum(${reportLineSign} * si.line_total)::numeric AS revenue
         FROM sale_items si
         JOIN sales s ON s.id = si.sale_id AND s.tenant_id = si.tenant_id
         JOIN products p ON p.id = si.product_id AND p.tenant_id = si.tenant_id
         WHERE si.tenant_id = $1
-          AND s.status IN ('completed', 'partial_refund')
+          AND s.status IN ${reportStatuses}
+          AND ${reportableLine}
           AND ($2::date IS NULL OR s.sold_at::date >= $2::date)
           AND ($3::date IS NULL OR s.sold_at::date <= $3::date)
           AND ($4::uuid IS NULL OR s.branch_id = $4)
@@ -299,11 +304,11 @@ export async function getSalesGraphData(tenantId, filters = {}) {
       `
         SELECT
           sold_at::date AS day,
-          count(*)::int AS "saleCount",
-          COALESCE(sum(final_amount), 0)::numeric AS revenue
-        FROM sales
+          COALESCE(sum(report_sale_count), 0)::int AS "saleCount",
+          COALESCE(sum(report_net), 0)::numeric AS revenue
+        FROM ${reportingSales} s
         WHERE tenant_id = $1
-          AND status IN ('completed', 'partial_refund')
+          AND status IN ${reportStatuses}
           AND ($2::date IS NULL OR sold_at::date >= $2::date)
           AND ($3::date IS NULL OR sold_at::date <= $3::date)
           AND ($4::uuid IS NULL OR branch_id = $4)
@@ -535,12 +540,12 @@ async function getDashboardInventory(tenantId, branchId) {
     `
       SELECT
         p.name,
-        COALESCE(bi.quantity, 0)::int AS stock,
+        COALESCE(bi.quantity, 0)::float8 AS stock,
         GREATEST(
           COALESCE(bi.quantity, 0),
           COALESCE(p.reorder_point, 10) * 4,
           1
-        )::int AS capacity,
+        )::float8 AS capacity,
         CASE
           WHEN COALESCE(bi.quantity, 0) <= 0 THEN 'critical'
           WHEN COALESCE(bi.quantity, 0) <= p.reorder_point THEN 'low'
@@ -567,13 +572,14 @@ async function getDashboardProducts(tenantId, { from, to, branchId }) {
       SELECT
         p.id,
         p.name,
-        sum(si.quantity)::int AS units,
-        sum(si.line_total)::numeric AS sales
+        sum(${reportLineSign} * si.quantity)::float8 AS units,
+        sum(${reportLineSign} * si.line_total)::numeric AS sales
       FROM sale_items si
       JOIN sales s ON s.id = si.sale_id AND s.tenant_id = si.tenant_id
       JOIN products p ON p.id = si.product_id AND p.tenant_id = si.tenant_id
       WHERE si.tenant_id = $1
-        AND s.status IN ('completed', 'partial_refund')
+        AND s.status IN ${reportStatuses}
+        AND ${reportableLine}
         AND ($2::date IS NULL OR s.sold_at::date >= $2::date)
         AND ($3::date IS NULL OR s.sold_at::date <= $3::date)
         AND ($4::uuid IS NULL OR s.branch_id = $4)
@@ -602,12 +608,16 @@ export async function getFullBranchDashboard(tenantId, filters = {}) {
 
     const totalsSql = `
       SELECT
-        count(*)::int AS "saleCount",
-        COALESCE(sum(final_amount), 0)::numeric AS "totalSales",
-        COALESCE(sum(final_amount - return_amount), 0)::numeric AS "netSales"
-      FROM sales
+        COALESCE(sum(report_sale_count), 0)::int AS "saleCount",
+        COALESCE(sum(report_gross), 0)::numeric AS "totalSales",
+        COALESCE(sum(report_net), 0)::numeric AS "netSales",
+        COALESCE(sum(report_refund), 0)::numeric AS "totalReturns",
+        COALESCE(sum(report_exchange_credit), 0)::numeric AS "exchangeCredit",
+        COALESCE(sum(report_tax), 0)::numeric AS "totalTax",
+        COALESCE(sum(report_tender), 0)::numeric AS "netTender"
+      FROM ${reportingSales} s
       WHERE tenant_id = $1
-        AND status IN ('completed', 'partial_refund')
+        AND status IN ${reportStatuses}
         AND ($2::date IS NULL OR sold_at::date >= $2::date)
         AND ($3::date IS NULL OR sold_at::date <= $3::date)
         AND ($4::uuid IS NULL OR branch_id = $4)
@@ -615,26 +625,27 @@ export async function getFullBranchDashboard(tenantId, filters = {}) {
 
     const profitSql = `
       SELECT COALESCE(
-        sum(si.line_total - (si.quantity * COALESCE(p.purchase_price, 0))),
+        sum(${reportLineSign} * (si.line_total - (si.quantity * COALESCE(si.unit_cost, p.purchase_price, 0)))),
         0
       )::numeric AS profit
       FROM sale_items si
       JOIN sales s ON s.id = si.sale_id AND s.tenant_id = si.tenant_id
       JOIN products p ON p.id = si.product_id AND p.tenant_id = si.tenant_id
       WHERE si.tenant_id = $1
-        AND s.status IN ('completed', 'partial_refund')
-        AND si.is_exchange = false
+        AND s.status IN ${reportStatuses}
+        AND ${reportableLine}
         AND ($2::date IS NULL OR s.sold_at::date >= $2::date)
         AND ($3::date IS NULL OR s.sold_at::date <= $3::date)
         AND ($4::uuid IS NULL OR s.branch_id = $4)
     `
 
     const itemsSql = `
-      SELECT COALESCE(sum(si.quantity), 0)::numeric AS "itemsSold"
+      SELECT COALESCE(sum(${reportLineSign} * si.quantity), 0)::numeric AS "itemsSold"
       FROM sale_items si
       JOIN sales s ON s.id = si.sale_id AND s.tenant_id = si.tenant_id
       WHERE si.tenant_id = $1
-        AND s.status IN ('completed', 'partial_refund')
+        AND s.status IN ${reportStatuses}
+        AND ${reportableLine}
         AND ($2::date IS NULL OR s.sold_at::date >= $2::date)
         AND ($3::date IS NULL OR s.sold_at::date <= $3::date)
         AND ($4::uuid IS NULL OR s.branch_id = $4)
@@ -643,11 +654,11 @@ export async function getFullBranchDashboard(tenantId, filters = {}) {
     const hourSql = `
       SELECT
         extract(hour FROM sold_at)::int AS hour,
-        count(*)::int AS "saleCount",
-        COALESCE(sum(final_amount), 0)::numeric AS revenue
-      FROM sales
+        COALESCE(sum(report_sale_count), 0)::int AS "saleCount",
+        COALESCE(sum(report_net), 0)::numeric AS revenue
+      FROM ${reportingSales} s
       WHERE tenant_id = $1
-        AND status IN ('completed', 'partial_refund')
+        AND status IN ${reportStatuses}
         AND ($2::date IS NULL OR sold_at::date >= $2::date)
         AND ($3::date IS NULL OR sold_at::date <= $3::date)
         AND ($4::uuid IS NULL OR branch_id = $4)
@@ -663,12 +674,13 @@ export async function getFullBranchDashboard(tenantId, filters = {}) {
         SELECT
           extract(hour FROM s.sold_at)::int AS hour,
           p.name AS product_name,
-          sum(si.quantity) AS qty
+          sum(${reportLineSign} * si.quantity) AS qty
         FROM sale_items si
         JOIN sales s ON s.id = si.sale_id AND s.tenant_id = si.tenant_id
         JOIN products p ON p.id = si.product_id AND p.tenant_id = si.tenant_id
         WHERE si.tenant_id = $1
-          AND s.status IN ('completed', 'partial_refund')
+          AND s.status IN ${reportStatuses}
+          AND ${reportableLine}
           AND ($2::date IS NULL OR s.sold_at::date >= $2::date)
           AND ($3::date IS NULL OR s.sold_at::date <= $3::date)
           AND ($4::uuid IS NULL OR s.branch_id = $4)
@@ -681,13 +693,14 @@ export async function getFullBranchDashboard(tenantId, filters = {}) {
       SELECT
         p.id,
         p.name,
-        sum(si.quantity)::int AS units,
-        sum(si.line_total)::numeric AS sales
+        sum(${reportLineSign} * si.quantity)::float8 AS units,
+        sum(${reportLineSign} * si.line_total)::numeric AS sales
       FROM sale_items si
       JOIN sales s ON s.id = si.sale_id AND s.tenant_id = si.tenant_id
       JOIN products p ON p.id = si.product_id AND p.tenant_id = si.tenant_id
       WHERE si.tenant_id = $1
-        AND s.status IN ('completed', 'partial_refund')
+        AND s.status IN ${reportStatuses}
+        AND ${reportableLine}
         AND ($2::date IS NULL OR s.sold_at::date >= $2::date)
         AND ($3::date IS NULL OR s.sold_at::date <= $3::date)
         AND ($4::uuid IS NULL OR s.branch_id = $4)
@@ -714,16 +727,16 @@ export async function getFullBranchDashboard(tenantId, filters = {}) {
           NULLIF(TRIM(hw.code), ''),
           'Unassigned till'
         ) AS "counterName",
-        count(s.id)::int AS "saleCount",
-        COALESCE(sum(s.final_amount), 0)::numeric AS revenue
-      FROM sales s
+        COALESCE(sum(s.report_sale_count), 0)::int AS "saleCount",
+        COALESCE(sum(s.report_net), 0)::numeric AS revenue
+      FROM ${reportingSales} s
       LEFT JOIN pos_counters c ON c.id = s.counter_id AND c.tenant_id = s.tenant_id
       LEFT JOIN staff st ON st.id = s.staff_id AND st.tenant_id = s.tenant_id
       LEFT JOIN branch_hardware hw
         ON hw.tenant_id = s.tenant_id
        AND hw.id::text = NULLIF(TRIM(st.hardware_device_id), '')
       WHERE s.tenant_id = $1
-        AND s.status IN ('completed', 'partial_refund')
+        AND s.status IN ${reportStatuses}
         AND ($2::date IS NULL OR s.sold_at::date >= $2::date)
         AND ($3::date IS NULL OR s.sold_at::date <= $3::date)
         AND ($4::uuid IS NULL OR s.branch_id = $4)
@@ -761,12 +774,12 @@ export async function getFullBranchDashboard(tenantId, filters = {}) {
     const inventorySql = `
       SELECT
         p.name,
-        COALESCE(bi.quantity, 0)::int AS stock,
+        COALESCE(bi.quantity, 0)::float8 AS stock,
         GREATEST(
           COALESCE(bi.quantity, 0),
           COALESCE(p.reorder_point, 10) * 4,
           1
-        )::int AS capacity,
+        )::float8 AS capacity,
         CASE
           WHEN COALESCE(bi.quantity, 0) <= 0 THEN 'critical'
           WHEN COALESCE(bi.quantity, 0) <= p.reorder_point THEN 'low'
@@ -889,15 +902,20 @@ export async function getFullBranchDashboard(tenantId, filters = {}) {
       date: scope.from || todayIso(),
       range: { from: scope.from, to: scope.to, branchId: scope.branchId },
       kpis: {
-        totalSales,
+        totalSales: netSales,
+        grossSales: totalSales,
+        totalReturns: Number(totals.totalReturns),
+        exchangeCredit: Number(totals.exchangeCredit),
+        totalTax: Number(totals.totalTax),
+        netTender: Number(totals.netTender),
         profit,
         saleCount,
         profitChangePct: pctChange(profit, prevProfit),
-        salesChangePct: pctChange(totalSales, Number(prevTotals.totalSales) || 0),
-        avgTicket: saleCount > 0 ? totalSales / saleCount : 0,
+        salesChangePct: pctChange(netSales, Number(prevTotals.netSales) || 0),
+        avgTicket: saleCount > 0 ? netSales / saleCount : 0,
       },
       dailySummary: {
-        revenue: totalSales,
+        revenue: netSales,
         itemsSold,
         orders: saleCount,
         peakHour,
@@ -917,8 +935,46 @@ export async function getFullBranchDashboard(tenantId, filters = {}) {
       })),
       staff,
       inventory: inventoryRes.rows || [],
+      stockHealth: (await q(BRANCH_STOCK_HEALTH_SQL, [tid, scope.branchId])).rows[0],
     }
   })
+}
+
+// Branch Manager's approval and stock tiles (proposal section 3).
+// Stock counts use branch_inventory for this branch; requests and POs are scoped to it.
+const BRANCH_STOCK_HEALTH_SQL = `
+      SELECT
+        (
+          SELECT count(*)::int FROM branch_inventory bi
+          WHERE bi.tenant_id = $1 AND COALESCE(bi.quantity, 0) <= 0
+            AND ($2::uuid IS NULL OR bi.branch_id = $2)
+        ) AS "outOfStock",
+        (
+          SELECT count(*)::int FROM branch_inventory bi
+          JOIN products p ON p.id = bi.product_id AND p.tenant_id = bi.tenant_id
+          WHERE bi.tenant_id = $1 AND bi.quantity > 0 AND bi.quantity <= p.reorder_point
+            AND ($2::uuid IS NULL OR bi.branch_id = $2)
+        ) AS "lowStock",
+        (
+          SELECT count(*)::int FROM purchase_orders
+          WHERE tenant_id = $1 AND status = 'pending'
+            AND ($2::uuid IS NULL OR branch_id = $2)
+        ) AS "purchaseOrdersAwaitingApproval",
+        (
+          SELECT count(*)::int FROM stock_requests
+          WHERE tenant_id = $1 AND status = 'open'
+            AND ($2::uuid IS NULL OR branch_id = $2)
+        ) AS "openStockRequests",
+        (
+          SELECT EXTRACT(EPOCH FROM (now() - min(created_at)))::bigint FROM stock_requests
+          WHERE tenant_id = $1 AND status = 'open'
+            AND ($2::uuid IS NULL OR branch_id = $2)
+        ) AS "oldestOpenRequestAgeSeconds"
+`
+
+export async function getBranchStockHealth(tenantId, branchId) {
+  const { rows } = await tenantQuery(tenantId, BRANCH_STOCK_HEALTH_SQL, [branchId || null])
+  return rows[0]
 }
 
 export async function buildBranchReport(tenantId, filters = {}) {
@@ -974,8 +1030,12 @@ export function renderBranchReportHtml(report) {
 
   <section class="kpis">
     <div class="kpi">Sale Count<strong>${escape(summary.saleCount)}</strong></div>
-    <div class="kpi">Total Sales<strong>${escape(summary.totalSales)}</strong></div>
+    <div class="kpi">Gross Sales<strong>${escape(summary.totalSales)}</strong></div>
     <div class="kpi">Net Sales<strong>${escape(summary.netSales)}</strong></div>
+    <div class="kpi">Returns<strong>${escape(summary.totalReturns)}</strong></div>
+    <div class="kpi">Exchange Credit<strong>${escape(summary.exchangeCredit)}</strong></div>
+    <div class="kpi">Net Tax<strong>${escape(summary.totalTax)}</strong></div>
+    <div class="kpi">Net Tender<strong>${escape(summary.totalPaid)}</strong></div>
     <div class="kpi">Items Sold<strong>${escape(summary.itemsSold)}</strong></div>
   </section>
 

@@ -179,9 +179,9 @@ export async function lowStockReport(tenantId, { branchId = null } = {}) {
         p.quantity,
         p.reorder_point AS "reorderPoint",
         CASE
-          WHEN p.quantity <= 0 THEN 'red'
-          WHEN p.quantity <= p.reorder_point THEN 'yellow'
-          ELSE 'green'
+          WHEN p.quantity <= 0 THEN 'out'
+          WHEN p.quantity <= p.reorder_point THEN 'low'
+          ELSE 'in'
         END AS status,
         c.name AS "categoryName"
       FROM products p

@@ -46,7 +46,7 @@ async function layeredQty(client, tenantId, productId) {
   return Number(rows[0]?.qty) || 0
 }
 
-async function insertLayer(client, tenantId, productId, qty, sellingPrice, purchasePrice) {
+async function insertLayer(client, tenantId, productId, qty, sellingPrice, purchasePrice, sourceLedgerId = null) {
   const amount = Number(qty)
   if (!(amount > 0)) return
   await tenantClientQuery(
@@ -54,47 +54,18 @@ async function insertLayer(client, tenantId, productId, qty, sellingPrice, purch
     tenantId,
     `
       INSERT INTO product_price_layers (
-        tenant_id, product_id, quantity_remaining, selling_price, purchase_price
+        tenant_id, product_id, quantity_remaining, selling_price, purchase_price, source_ledger_id
       )
-      VALUES ($1, $2, $3, $4, $5)
+      VALUES ($1, $2, $3, $4, $5, $6)
     `,
-    [productId, amount, sellingPrice ?? 0, purchasePrice ?? null],
+    [productId, amount, sellingPrice ?? 0, purchasePrice ?? null, sourceLedgerId],
   )
 }
 
-// Merge into the newest open layer when the price matches so FIFO stays intact.
-async function appendLayer(client, tenantId, productId, qty, sellingPrice, purchasePrice) {
-  const amount = Number(qty)
-  if (!(amount > 0)) return
+// Each stock-in gets its own batch (no merging), so every batch maps to exactly one ledger row.
+async function appendLayer(client, tenantId, productId, qty, sellingPrice, purchasePrice, sourceLedgerId = null) {
   const sell = Number(sellingPrice) || 0
-  const { rows } = await tenantClientQuery(
-    client,
-    tenantId,
-    `
-      SELECT id, selling_price AS "sellingPrice"
-      FROM product_price_layers
-      WHERE tenant_id = $1 AND product_id = $2 AND quantity_remaining > 0
-      ORDER BY created_at DESC, id DESC
-      LIMIT 1
-      FOR UPDATE
-    `,
-    [productId],
-  )
-  const newest = rows[0]
-  if (newest && Number(newest.sellingPrice) === sell) {
-    await tenantClientQuery(
-      client,
-      tenantId,
-      `
-        UPDATE product_price_layers
-        SET quantity_remaining = quantity_remaining + $3
-        WHERE tenant_id = $1 AND id = $2
-      `,
-      [newest.id, amount],
-    )
-    return
-  }
-  await insertLayer(client, tenantId, productId, amount, sell, purchasePrice)
+  await insertLayer(client, tenantId, productId, qty, sell, purchasePrice, sourceLedgerId)
 }
 
 async function rewriteOpenLayers(client, tenantId, productId, sellingPrice, purchasePrice) {
@@ -103,12 +74,10 @@ async function rewriteOpenLayers(client, tenantId, productId, sellingPrice, purc
     tenantId,
     `
       UPDATE product_price_layers
-      SET
-        selling_price = COALESCE($3::numeric, selling_price),
-        purchase_price = COALESCE($4::numeric, purchase_price)
+      SET selling_price = COALESCE($3::numeric, selling_price)
       WHERE tenant_id = $1 AND product_id = $2 AND quantity_remaining > 0
     `,
-    [productId, sellingPrice ?? null, purchasePrice ?? null],
+    [productId, sellingPrice ?? null],
   )
   await tenantClientQuery(
     client,
@@ -156,21 +125,27 @@ async function promoteFrontPrice(client, tenantId, productId) {
   )
 }
 
-async function consumeLayers(client, tenantId, productId, qty) {
+// Takes units from batches and returns the cost of what was taken.
+// preferLedgerId: take from the batch created by that stock-in first (reversals), then FIFO.
+async function consumeLayers(client, tenantId, productId, qty, { preferLedgerId = null, fallbackCost = 0 } = {}) {
   let left = Number(qty)
-  if (!(left > 0)) return
+  let cost = 0
+  if (!(left > 0)) return { taken: 0, cost: 0 }
   const { rows } = await tenantClientQuery(
     client,
     tenantId,
     `
-      SELECT id, quantity_remaining AS "quantityRemaining"
+      SELECT id, quantity_remaining AS "quantityRemaining", purchase_price AS "purchasePrice",
+             source_ledger_id AS "sourceLedgerId"
       FROM product_price_layers
       WHERE tenant_id = $1 AND product_id = $2 AND quantity_remaining > 0
-      ORDER BY created_at ASC, id ASC
+      ORDER BY (source_ledger_id IS NOT DISTINCT FROM $3::uuid AND $3::uuid IS NOT NULL) DESC,
+               created_at ASC, id ASC
       FOR UPDATE
     `,
-    [productId],
+    [productId, preferLedgerId],
   )
+  const taken = Math.min(Number(qty), rows.reduce((s, l) => s + Number(l.quantityRemaining), 0))
   for (const layer of rows) {
     if (left <= 0) break
     const have = Number(layer.quantityRemaining) || 0
@@ -185,9 +160,12 @@ async function consumeLayers(client, tenantId, productId, qty) {
       `,
       [layer.id, take],
     )
+    const unitCost = layer.purchasePrice == null ? Number(fallbackCost) || 0 : Number(layer.purchasePrice)
+    cost += take * unitCost
     left -= take
   }
   await promoteFrontPrice(client, tenantId, productId)
+  return { taken, cost: Math.round(cost * 100) / 100 }
 }
 
 // Cover stock that existed before layers were tracked, at the current product price.
@@ -218,17 +196,18 @@ async function announcePriceChange(client, tenantId, productId, branchId, oldPri
   ;(client.afterCommit ||= []).push(() => broadcastSyncRequired(tenantId, branchId || null, 'price'))
 }
 
-// delta > 0 adds a lot. delta < 0 sells or removes oldest-priced units first.
+// delta > 0 adds a lot (tagged with sourceLedgerId). delta < 0 sells or removes units:
+// oldest first, or from preferLedgerId's batch first. Returns { unitCost } for removals.
 export async function applyPriceLayersForMovement(
   client,
   tenantId,
-  { productId, delta, sellingPrice = null, purchasePrice = null },
+  { productId, delta, sellingPrice = null, purchasePrice = null, sourceLedgerId = null, preferLedgerId = null },
 ) {
   const change = Number(delta) || 0
-  if (!change || !productId) return
+  if (!change || !productId) return null
 
   const product = await loadProduct(client, tenantId, productId)
-  if (!product) return
+  if (!product) return null
 
   const onHand = Number(product.quantity) || 0
   const layered = await layeredQty(client, tenantId, productId)
@@ -244,7 +223,7 @@ export async function applyPriceLayersForMovement(
       await rewriteOpenLayers(client, tenantId, productId, sellingPrice, purchasePrice)
     }
 
-    await appendLayer(client, tenantId, productId, change, nextSell, nextBuy)
+    await appendLayer(client, tenantId, productId, change, nextSell, nextBuy, sourceLedgerId)
 
     if (!keepOld && (sellingPrice != null || purchasePrice != null)) {
       await rewriteOpenLayers(client, tenantId, productId, sellingPrice, purchasePrice)
@@ -252,11 +231,15 @@ export async function applyPriceLayersForMovement(
       await promoteFrontPrice(client, tenantId, productId)
     }
     await announcePriceChange(client, tenantId, productId, product.branchId, product.sellingPrice)
-    return
+    return null
   }
 
   const removed = Math.abs(change)
   const before = onHand + removed
   await seedUnlayered(client, tenantId, productId, product, before - layered)
-  await consumeLayers(client, tenantId, productId, removed)
+  const { taken, cost } = await consumeLayers(client, tenantId, productId, removed, {
+    preferLedgerId,
+    fallbackCost: product.purchasePrice,
+  })
+  return { unitCost: taken > 0 ? Math.round((cost / taken) * 100) / 100 : null }
 }

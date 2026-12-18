@@ -9,12 +9,15 @@ import {
   buildBootstrapSnapshot,
   buildDeltaSnapshot,
   ingestSyncEvent,
+  listInvoiceDocumentsForPos,
   listSalesForPosPull,
   listSyncEvents,
+  sessionSupportsInvoiceDocuments,
 } from './sync.model.js'
 import {
   bootstrapQuerySchema,
   deltaQuerySchema,
+  isInvoiceDocumentEvent,
   normalizeSyncEventPayload,
   parseSchemaOrThrow,
   pushBodySchema,
@@ -29,7 +32,7 @@ import {
   buildPushEventContext,
   buildRejectedPushEvent,
 } from './sync.errors.js'
-import { mapSnapshotForPos } from './sync.mapper.js'
+import { mapSnapshotForPos, POS_SYNC_CAPABILITIES } from './sync.mapper.js'
 import { success } from '../../utils/response.util.js'
 import { paginatedResult } from '../../utils/pagination.util.js'
 
@@ -51,10 +54,12 @@ export async function push(req, res) {
   const events = []
 
   for (const event of parsed.events) {
+    const document = isInvoiceDocumentEvent({ ...event, invoiceContractVersion: parsed.invoiceContractVersion })
     const normalized = {
       ...event,
       deviceId: event.deviceId || parsed.deviceId || null,
-      payload: normalizeSyncEventPayload(event.eventType, event.payload),
+      payload: document ? event.payload : normalizeSyncEventPayload(event.eventType, event.payload),
+      invoiceContractVersion: document ? 2 : 1,
     }
     const context = buildPushEventContext(event.eventType, normalized.payload)
 
@@ -65,6 +70,7 @@ export async function push(req, res) {
           ...normalized,
           branchId,
           syncedBy: req.user.id,
+          sessionId: req.sessionId,
         },
         req.user.id,
       )
@@ -109,6 +115,7 @@ export async function push(req, res) {
       rejected,
       skipped,
       events,
+      capabilities: POS_SYNC_CAPABILITIES,
       acceptedCount,
       rejectedCount,
       skippedCount: skipped.length,
@@ -140,12 +147,18 @@ export async function delta(req, res) {
 export async function sales(req, res) {
   const query = parseSchemaOrThrow(salesPullQuerySchema, req.query, 'Sales pull query')
   const branchId = resolveSyncPullBranchId(req, query.branchId)
-  const result = await listSalesForPosPull(req.tenantId, {
+  const configuredBranches = (process.env.POS_INVOICE_V2_HISTORY_BRANCHES || '').split(',').map((value) => value.trim())
+  const documentHistory = query.invoiceContractVersion === '2' || (!query.invoiceContractVersion && (
+    configuredBranches.includes(branchId) || await sessionSupportsInvoiceDocuments(req.tenantId, req.sessionId)
+  ))
+  const list = documentHistory ? listInvoiceDocumentsForPos : listSalesForPosPull
+  const result = await list(req.tenantId, {
     branchId,
     page: query.page,
     limit: query.limit,
   })
-  return success(res, paginatedResult(result.items, result))
+  const data = paginatedResult(result.items, result)
+  return success(res, documentHistory ? { ...data, invoiceContractVersion: 2 } : data)
 }
 
 // Cloud pos_sync_events audit log — not POS catalog.

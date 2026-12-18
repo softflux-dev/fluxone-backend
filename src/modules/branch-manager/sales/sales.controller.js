@@ -1,4 +1,4 @@
-import { listSales, refundSale } from './sales.model.js'
+import { getSaleFamily, isInvoiceDocument, listSaleFamilies, listSales, refundSale } from './sales.model.js'
 import { resolveListBranchId } from '../staff/staff.access.js'
 import { isTenantWideAdmin } from '../../../utils/branchScope.util.js'
 import { ROLES } from '../../../config/constants.js'
@@ -20,21 +20,7 @@ export async function salesList(req, res) {
       includeEmployee: isTenantWideAdmin(req.user?.role),
       includeBranchSaleDetails: req.user?.role === ROLES.BRANCH_MANAGER,
     }
-    const rows = await listSales(req.tenantId, filters)
-
-    // Calculate dynamic KPIs for the list response
-    const totalSalesSum = rows.reduce((acc, r) => acc + parseFloat(r.finalAmount || 0), 0)
-    const refundCount = rows.filter((r) => r.status === 'refunded').length
-    const totalTransactions = rows.length
-
-    return success(res, {
-      items: rows,
-      kpis: {
-        totalSales: totalSalesSum,
-        totalRefunds: refundCount,
-        transactionCount: totalTransactions,
-      },
-    })
+    return success(res, await listSaleFamilies(req.tenantId, filters))
   } catch (err) {
     return failFromError(res, err, 'Failed to retrieve sales logs')
   }
@@ -44,13 +30,26 @@ export async function processRefund(req, res) {
   const { id } = req.validated.params
   try {
     const branchId = resolveListBranchId(req, req.validated.query?.branchId)
-    const row = await refundSale(req.tenantId, id, { branchId })
-    if (!row) {
-      return fail(res, 'Sale record not found or already refunded', 404)
+    if (await isInvoiceDocument(req.tenantId, id, branchId)) {
+      return fail(res, 'Use the POS to issue a return or exchange for this invoice.', 409)
     }
-    return success(res, row)
+    const row = id.length === 8 ? null : await refundSale(req.tenantId, id, { branchId })
+    return row ? success(res, row) : fail(res, 'Sale record not found or already refunded', 404)
   } catch (err) {
     return failFromError(res, err, 'Failed to process refund')
+  }
+}
+
+export async function saleDetail(req, res) {
+  try {
+    const result = await getSaleFamily(req.tenantId, req.validated.params.id, {
+      branchId: resolveListBranchId(req),
+      includeEmployee: true,
+      includeBranchSaleDetails: req.user?.role === ROLES.BRANCH_MANAGER,
+    })
+    return result ? success(res, result) : fail(res, 'Invoice not found', 404)
+  } catch (err) {
+    return failFromError(res, err, 'Failed to load invoice')
   }
 }
 
@@ -59,7 +58,7 @@ export async function saleExportDetails(req, res) {
     const branchId = resolveListBranchId(req)
     const [sale] = await listSales(req.tenantId, {
       branchId,
-      saleId: req.validated.params.id,
+      reference: req.validated.params.id,
       includeEmployee: true,
     })
     if (!sale) return fail(res, 'Sale not found', 404)

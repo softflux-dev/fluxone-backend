@@ -1,17 +1,12 @@
 import { z } from 'zod'
 import { empty, paginationQuery } from '../shared.validator.js'
 
+// Single IM dashboard query: alert page (page/limit) plus optional stock-graph date range (from/to)
 export const dashboardQuerySchema = z.object({
   body: empty,
   params: empty,
-  query: z.object({
+  query: paginationQuery.extend({
     from: z.coerce.date().optional(),
     to: z.coerce.date().optional(),
   }),
-})
-
-export const dashboardAlertsQuerySchema = z.object({
-  body: empty,
-  params: empty,
-  query: paginationQuery,
 })

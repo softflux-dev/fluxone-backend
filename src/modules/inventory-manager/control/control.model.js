@@ -1183,12 +1183,23 @@ export async function insertLedgerEventInTx(client, tenantId, event) {
   const oldQty = Number(productRow?.quantity) || 0
   const handDelta = onHandDelta(event.movementType, event.quantity)
   await applyOnHand(client, tenantId, event.productId, handDelta)
-  await applyPriceLayersForMovement(client, tenantId, {
+  // Stock-in: the batch is tagged with this ledger row. Stock-out: the cost actually taken is recorded.
+  const layerResult = await applyPriceLayersForMovement(client, tenantId, {
     productId: event.productId,
     delta: handDelta,
     sellingPrice: event.sellingPrice ?? null,
     purchasePrice: event.unitCost ?? null,
+    sourceLedgerId: rows[0].id,
   })
+  if (layerResult?.unitCost != null) {
+    await tenantClientQuery(
+      client,
+      tenantId,
+      `UPDATE inventory_ledger SET unit_cost = $3 WHERE tenant_id = $1 AND id = $2`,
+      [rows[0].id, layerResult.unitCost],
+    )
+    rows[0].unitCost = layerResult.unitCost
+  }
 
   // Stock-in received at a branch: allocate to branch_inventory (company total already bumped)
   if (event.movementType === MOVEMENT_TYPES.IN && destinationBranchId && !event.posEventId) {
@@ -1364,6 +1375,7 @@ export async function updateLedgerEvent(
     await applyPriceLayersForMovement(client, tenantId, {
       productId: existing.productId,
       delta,
+      preferLedgerId: existing.id,
     })
 
     // Reverse/apply branch allocation when stock-in was received at a branch
@@ -1420,6 +1432,7 @@ export async function deleteLedgerEvent(
       await applyPriceLayersForMovement(client, tenantId, {
         productId: existing.productId,
         delta: reverseDelta,
+        preferLedgerId: existing.id,
       })
       if (existing.toBranchId && existing.movementType === MOVEMENT_TYPES.IN) {
         await adjustBranchInventory(
@@ -1878,7 +1891,7 @@ async function resolveProductForImport(client, tenantId, row, { branchId = null 
         AND NOT (type = 'variant' AND parent_id IS NULL)
         AND ($2::uuid IS NULL OR branch_id = $2)
         AND (
-          ($3::text IS NOT NULL AND lower(item_code) = lower($3))
+          ($3::text IS NOT NULL AND (lower(item_code) = lower($3) OR display_id = upper($3)))
           OR ($4::text IS NOT NULL AND barcode = $4)
         )
         AND (
@@ -1886,7 +1899,7 @@ async function resolveProductForImport(client, tenantId, row, { branchId = null 
           OR COALESCE(variant_label, '') ILIKE '%' || $5 || '%'
         )
       ORDER BY
-        CASE WHEN $3::text IS NOT NULL AND lower(item_code) = lower($3) THEN 0 ELSE 1 END,
+        CASE WHEN $3::text IS NOT NULL AND (lower(item_code) = lower($3) OR display_id = upper($3)) THEN 0 ELSE 1 END,
         created_at ASC
       LIMIT 5
     `,
