@@ -142,9 +142,9 @@ export async function dashboard(_req, res) {
 }
 
 export async function listCompanies(req, res) {
-  const { q, status, from, to } = req.validated.query
+  const { q, status, industry, country, from, to } = req.validated.query
   const { page, limit, offset } = parsePagination(req.validated.query)
-  const { items, stats, total } = await m.listCompanies({ q, status, from, to, limit, offset })
+  const { items, stats, total } = await m.listCompanies({ q, status, industry, country, from, to, limit, offset })
   return success(res, { items, stats, pagination: buildPaginationMeta({ page, limit, total }) })
 }
 

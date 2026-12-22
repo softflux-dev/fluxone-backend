@@ -26,9 +26,9 @@ const notifyAdmin = (after, approved) => quiet(createNotification(after.companyI
 export const pushCounts = () => quiet(r.requestCounts().then((c) => broadcast('requests', c)))
 
 export async function listRequests(req, res) {
-  const { status, q, from, to } = req.validated.query
+  const { status, q, field, from, to } = req.validated.query
   const { page, limit, offset } = parsePagination(req.validated.query)
-  const [{ rows, total }, counts] = await Promise.all([r.listRequests({ status, q, from, to, limit, offset }), r.requestCounts()])
+  const [{ rows, total }, counts] = await Promise.all([r.listRequests({ status, q, field, from, to, limit, offset }), r.requestCounts()])
   return success(res, { items: rows, counts, pagination: buildPaginationMeta({ page, limit, total }) })
 }
 

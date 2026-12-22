@@ -1,3 +1,4 @@
+import { normalizeImageUrl } from '../../utils/uploadUrl.util.js'
 import { query } from '../../config/db.js'
 
 // ---- Super Admin accounts & sessions -------------------------------------------------
@@ -70,7 +71,7 @@ const companyLookupColumn = (id) => id.includes('-CMP-') ? REF_SQL : 't.id'
 
 // Company Admin = the tenant's oldest b2b_admin user (role_id 3).
 const COMPANY_SELECT = `
-  SELECT t.id, ${REF_SQL} AS ref, t.name, t.industry, t.description,
+  SELECT t.id, ${REF_SQL} AS ref, t.name, t.industry, t.description, t.logo_url AS "logoUrl",
          t.country, t.state, t.city, t.address, t.default_currency AS currency, t.status,
          t.blocked_reason AS "blockedReason", t.created_at AS "createdAt",
          a.id AS "adminId", a.display_id AS "adminRef", a.full_name AS "adminName", a.email AS "adminEmail", a.phone AS "adminPhone",
@@ -85,6 +86,7 @@ export function mapCompany(r) {
   const { adminId, adminRef, adminName, adminEmail, adminPhone, adminDesignation, adminImage, passwordSet, ...company } = r
   return {
     ...company,
+    logoUrl: normalizeImageUrl(company.logoUrl),
     industry: company.industry || '',
     description: company.description || '',
     country: company.country || '',
@@ -101,12 +103,14 @@ export async function getCompany(id, run = query) {
   return mapCompany(rows[0])
 }
 
-export async function listCompanies({ q, status, from, to, limit, offset }) {
+export async function listCompanies({ q, status, industry, country, from, to, limit, offset }) {
   const where = []
   const params = []
   const add = (sql, v) => { params.push(v); where.push(sql.replaceAll('?', `$${params.length}`)) }
   const like = `(t.name ILIKE ? OR a.full_name ILIKE ? OR a.email ILIKE ? OR t.city ILIKE ? OR ${REF_SQL} ILIKE ? OR a.display_id ILIKE ?)`
   if (q) add(like, `%${q.replace(/[%_\\]/g, (c) => `\\${c}`)}%`)
+  if (industry) add('t.industry = ?', industry)
+  if (country) add('t.country = ?', country)
   if (from) add('t.created_at::date >= ?', from)
   if (to) add('t.created_at::date <= ?', to)
   const base = where.length ? `WHERE ${where.join(' AND ')}` : ''

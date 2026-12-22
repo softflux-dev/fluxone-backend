@@ -1,16 +1,21 @@
+import { normalizeImageUrl } from '../../utils/uploadUrl.util.js'
 import { query } from '../../config/db.js'
 
 const SELECT = `
   SELECT r.id, 'REQ-' || upper(left(r.id::text, 6)) AS ref, r.user_id AS "userId", r.status, r.fields, r.email_verified AS "emailVerified", r.reject_reason AS "rejectReason",
          r.created_at AS "submittedAt", r.decided_at AS "decidedAt",
-         t.id AS "companyId", t.display_id AS "companyRef", t.name AS "companyName", u.full_name AS "adminName", u.email AS "adminEmail"
+         t.id AS "companyId", t.display_id AS "companyRef", t.name AS "companyName", t.logo_url AS "companyLogoUrl", u.full_name AS "adminName", u.email AS "adminEmail", u.image_url AS "adminImage"
     FROM profile_change_requests r
     JOIN tenants t ON t.id = r.tenant_id
     JOIN users u ON u.id = r.user_id`
 
-export async function listRequests({ status, q, from, to, limit, offset }) {
+export async function listRequests({ status, q, field, from, to, limit, offset }) {
   const where = []; const p = []
   if (status) { p.push(status); where.push(`r.status = $${p.length}`) }
+  if (field) {
+    p.push(field)
+    where.push(`jsonb_exists(r.fields, $${p.length})`)
+  }
   if (q) {
     p.push(`%${q.replace(/[%_\\]/g, (c) => `\\${c}`)}%`)
     const search = `$${p.length}`
@@ -24,7 +29,7 @@ export async function listRequests({ status, q, from, to, limit, offset }) {
     query(`${SELECT} ${w} ORDER BY r.created_at DESC LIMIT ${Number(limit)} OFFSET ${Number(offset)}`, p),
     query(`SELECT count(*)::int AS n FROM profile_change_requests r JOIN tenants t ON t.id=r.tenant_id JOIN users u ON u.id=r.user_id ${w}`, p),
   ])
-  return { rows: rows.rows, total: count.rows[0].n }
+  return { rows: rows.rows.map(mapRequest), total: count.rows[0].n }
 }
 
 export async function requestCounts() {
@@ -34,7 +39,11 @@ export async function requestCounts() {
   return c
 }
 
+function mapRequest(row) {
+  return { ...row, companyLogoUrl: normalizeImageUrl(row.companyLogoUrl), adminImage: normalizeImageUrl(row.adminImage) }
+}
+
 export async function getRequest(id, run = query) {
   const { rows } = await run(`${SELECT} WHERE r.id = $1`, [id])
-  return rows[0] || null
+  return rows[0] ? mapRequest(rows[0]) : null
 }

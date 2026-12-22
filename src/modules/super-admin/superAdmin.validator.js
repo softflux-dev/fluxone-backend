@@ -116,6 +116,8 @@ export const listCompaniesSchema = wrap(
   z.object({
     q: z.string().trim().max(100).optional(),
     status: z.enum(['active', 'blocked']).optional(),
+    industry: z.string().trim().min(1).max(100).optional(),
+    country: z.string().trim().min(1).max(100).optional(),
     from: z.iso.date().optional(),
     to: z.iso.date().optional(),
     page: z.coerce.number().int().min(1).optional(),
@@ -145,6 +147,7 @@ export const listRequestsSchema = wrap(
   z.object({
     q: z.string().trim().max(100).optional(),
     status: z.enum(['pending', 'approved', 'rejected', 'cancelled']).optional(),
+    field: z.enum(['name', 'email', 'phone', 'designation', 'image']).optional(),
     from: z.iso.date().optional(),
     to: z.iso.date().optional(),
     page: z.coerce.number().int().min(1).optional(),
