@@ -26,6 +26,9 @@ export const pool = new Pool({
   ssl: isSupabase ? { rejectUnauthorized: false } : undefined,
 })
 
+// An idle connection dropped by the server must not crash the process; the pool replaces it.
+pool.on('error', (err) => console.error('[db] idle client error:', err.message))
+
 let keepAliveTimer = null
 
 function startPoolKeepAlive() {

@@ -1,19 +1,17 @@
-import { getInvoiceById, getInvoicesSummary, listInvoices } from './invoices.model.js'
+import { companyInvoice, companyInvoices, companyOverview } from '../../super-admin/billing/billing.company.js'
 import { fail, success } from '../../../utils/response.util.js'
-import { paginatedResult } from '../../../utils/pagination.util.js'
+
+// Billing for the logged-in company only (spec 7). Read-only.
+export async function invoicesOverview(req, res) {
+  return success(res, await companyOverview(req.tenantId))
+}
 
 export async function invoicesList(req, res) {
-  const result = await listInvoices(req.tenantId, req.validated.query)
-  return success(res, paginatedResult(result.items, result))
+  return success(res, await companyInvoices(req.tenantId, { status: req.query.status, page: req.query.page }))
 }
 
 export async function invoiceDetail(req, res) {
-  const row = await getInvoiceById(req.tenantId, req.validated.params.id)
+  const row = await companyInvoice(req.tenantId, req.params.id)
   if (!row) return fail(res, 'Invoice not found', 404)
   return success(res, row)
-}
-
-export async function invoicesSummary(req, res) {
-  const summary = await getInvoicesSummary(req.tenantId)
-  return success(res, summary)
 }

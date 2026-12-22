@@ -24,7 +24,7 @@ const AUTH_USER_SELECT = `
     to_char(b.opening_time, 'HH24:MI') AS "openingTime",
     to_char(b.closing_time, 'HH24:MI') AS "closingTime",
     COALESCE(b.working_days, ARRAY[]::text[]) AS "workingDays",
-    COALESCE(u.image_url, s.image_url) AS "imageUrl",
+    CASE WHEN r.slug = 'b2b_admin' AND t.logo_url IS NOT NULL THEN t.logo_url ELSE COALESCE(u.image_url, s.image_url) END AS "imageUrl",
     t.logo_url AS "logoUrl",
     t.contact_numbers AS "contactPhone"
   FROM users u

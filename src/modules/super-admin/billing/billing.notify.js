@@ -1,0 +1,98 @@
+// Billing email outbox (spec 6). Changes queue a row; dispatchPending() sends it after the transaction.
+import { query } from '../../../config/db.js'
+import { sendBillingEmail } from '../../../mail/mail.service.js'
+
+const money = (n) => `PKR ${Number(n).toLocaleString('en-US', { maximumFractionDigits: 2 })}`
+
+// Spec 6.2 wording. "cancelled" and "plan changed" wording is ours, flagged in rules.md (R31).
+const TEMPLATES = {
+  issued: (v) => ({
+    subject: `Your Flux One invoice ${v.invoiceId}`,
+    text: `Hello ${v.name}, your invoice ${v.invoiceId} for ${v.plan} (${v.period}) of ${money(v.amount)} has been issued. It is due on ${v.dueDate}. You can view it under Invoices in your account. For payment details, contact ${v.supportEmail} or ${v.supportPhone}.`,
+  }),
+  upcoming: (v) => ({
+    subject: `Invoice ${v.invoiceId} is due on ${v.dueDate}`,
+    text: `Hello ${v.name}, this is a reminder that invoice ${v.invoiceId} of ${money(v.amount)} is due on ${v.dueDate}.`,
+  }),
+  due_today: (v) => ({
+    subject: `Invoice ${v.invoiceId} is due today`,
+    text: `Hello ${v.name}, invoice ${v.invoiceId} of ${money(v.amount)} is due today, ${v.dueDate}.`,
+  }),
+  overdue: (v) => ({
+    subject: `Invoice ${v.invoiceId} is overdue`,
+    text: `Hello ${v.name}, invoice ${v.invoiceId} of ${money(v.amount)} was due on ${v.dueDate} and has not been received. Please contact ${v.supportEmail} or ${v.supportPhone}.`,
+  }),
+  paid: (v) => ({
+    subject: `Payment received for invoice ${v.invoiceId}`,
+    text: `Hello ${v.name}, we have received your payment of ${money(v.amount)} for invoice ${v.invoiceId} on ${v.paidDate}. Thank you.`,
+  }),
+  cancelled: (v) => ({
+    subject: `Invoice ${v.invoiceId} has been cancelled`,
+    text: `Hello ${v.name}, invoice ${v.invoiceId} of ${money(v.amount)} has been cancelled. Reason: ${v.reason}.`,
+  }),
+  plan_changed: (v) => ({
+    subject: `Your plan has been changed to ${v.plan}`,
+    text: `Hello ${v.name}, your plan has been changed to ${v.plan}, effective ${v.effectiveOn}. For questions, contact ${v.supportEmail} or ${v.supportPhone}.`,
+  }),
+  usage_warning: (v) => ({
+    subject: `You have used ${v.percent}% of your ${v.item} limit`,
+    text: `Hello ${v.name}, your company has used ${v.used} of ${v.limit} ${v.item} on the ${v.plan} plan. To upgrade, contact ${v.supportEmail} or ${v.supportPhone}.`,
+  }),
+}
+
+// Queue a notice inside the caller's transaction. Same dedupe key twice does nothing.
+export async function queueNotice(client, { tenantId, invoiceId = null, key, template, vars = {} }) {
+  await client.query(
+    `INSERT INTO billing_notifications (tenant_id, invoice_id, template, vars, dedupe_key)
+     VALUES ($1, $2, $3, $4::jsonb, $5) ON CONFLICT (dedupe_key) DO NOTHING`,
+    [tenantId, invoiceId, template, JSON.stringify(vars), key],
+  )
+}
+
+async function recipientFor(tenantId) {
+  const { rows } = await query(
+    `SELECT u.email FROM users u JOIN roles r ON r.id = u.role_id
+     WHERE u.tenant_id = $1 AND r.slug = 'b2b_admin' AND u.is_active = true AND u.email IS NOT NULL
+     ORDER BY u.created_at LIMIT 1`,
+    [tenantId],
+  )
+  return rows[0]?.email || null
+}
+
+async function nameFor(tenantId) {
+  const { rows } = await query(`SELECT name FROM tenants WHERE id = $1`, [tenantId])
+  return rows[0]?.name || 'there'
+}
+
+// Sends pending rows. Called after each billing operation commits. Failures are recorded, not thrown.
+export async function dispatchPending(limit = 50) {
+  const { rows } = await query(
+    `SELECT n.id, n.tenant_id AS "tenantId", n.template, n.vars FROM billing_notifications n
+     WHERE n.status = 'pending' ORDER BY n.created_at LIMIT $1`,
+    [limit],
+  )
+  const { rows: [settings] } = await query(`SELECT support_email AS "supportEmail", support_phone AS "supportPhone" FROM billing_settings WHERE id = 1`)
+  for (const row of rows) {
+    const to = await recipientFor(row.tenantId)
+    if (!to) {
+      await query(`UPDATE billing_notifications SET status = 'no_recipient', sent_at = now() WHERE id = $1`, [row.id])
+      continue
+    }
+    const render = TEMPLATES[row.template]
+    if (!render) {
+      await query(`UPDATE billing_notifications SET status = 'failed', error = 'unknown template' WHERE id = $1`, [row.id])
+      continue
+    }
+    const vars = { name: await nameFor(row.tenantId), supportEmail: settings.supportEmail || 'support', supportPhone: settings.supportPhone || '', ...row.vars }
+    const { subject, text } = render(vars)
+    const result = await sendBillingEmail({ to, subject, text })
+    const status = result?.error ? 'failed' : result?.stubbed ? 'stubbed' : 'sent'
+    await query(
+      `UPDATE billing_notifications SET status = $2, recipient = $3, error = $4, sent_at = now() WHERE id = $1`,
+      [row.id, status, to, result?.error || null],
+    )
+  }
+  return rows.length
+}
+
+export { TEMPLATES }

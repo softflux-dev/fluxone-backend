@@ -193,3 +193,8 @@ export async function sendNewChangeRequestEmail({ toEmails, ...rest }) {
   const { subject, text, html } = buildNewChangeRequestEmail(rest)
   return Promise.all(toEmails.map((to) => sendMail({ to, subject, text, html })))
 }
+
+// Billing emails (plain text). Never throws: the billing change is already committed.
+export async function sendBillingEmail({ to, subject, text }) {
+  return sendMail({ to, subject, text })
+}

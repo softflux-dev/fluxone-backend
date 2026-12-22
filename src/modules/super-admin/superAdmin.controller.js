@@ -1,6 +1,6 @@
 import bcrypt from 'bcryptjs'
 import crypto from 'node:crypto'
-import { withTransaction } from '../../config/db.js'
+import { query, withTransaction } from '../../config/db.js'
 import { BCRYPT_COST, ROLE_IDS, ROLES } from '../../config/constants.js'
 import { fail, failFromError, success } from '../../utils/response.util.js'
 import { assertIdentityAvailable } from '../../utils/identity.util.js'
@@ -159,6 +159,16 @@ export async function companyDetail(req, res) {
 
 export async function companyHistory(req, res) {
   return success(res, await m.listHistory(req.validated.params.id))
+}
+
+export async function setWhiteLabelLogo(req, res) {
+  if (!req.file) return fail(res, 'Choose a logo image (JPG, PNG or WebP).', 422)
+  const logoUrl = resolveUploadUrl(req.file)
+  if (!logoUrl) return fail(res, 'Could not save the logo.', 422)
+  const company = await m.getCompany(req.validated.params.id)
+  if (!company) return fail(res, 'Company not found', 404)
+  await query('UPDATE tenants SET logo_url = $1 WHERE id = $2', [logoUrl, company.id])
+  return success(res, { logoUrl })
 }
 
 async function assertUnique(run, { name, adminEmail, exceptTenantId = null, exceptUserId = null, emailConflictMessage = DUPLICATE_MESSAGE }) {

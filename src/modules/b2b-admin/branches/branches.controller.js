@@ -1,3 +1,4 @@
+import { assertRoleWithinLimit, assertWithinLimit } from '../../super-admin/billing/billing.usage.js'
 import bcrypt from 'bcryptjs'
 import {
   createBranchWithManager,
@@ -93,6 +94,8 @@ export async function createBranch(req, res) {
   let created
   try {
     const managerProfileImage = resolveUploadUrl(uploadedFile(req, 'profile_image'), req)
+    await assertWithinLimit(req.tenantId, 'maxBranches')
+    await assertRoleWithinLimit(req.tenantId, 'branch_manager')
     created = await createBranchWithManager(req.tenantId, {
       name: body.name,
       location: body.location,

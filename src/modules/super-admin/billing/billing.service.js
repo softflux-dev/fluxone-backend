@@ -1,0 +1,804 @@
+// Subscriptions and billing invoices (spec v1.0). Rules come from FluxOne-Desktop/docs/decisions/rules.md.
+import { query, withTransaction } from '../../../config/db.js'
+import { queueNotice, dispatchPending } from './billing.notify.js'
+
+export const LIMIT_KEYS = [
+  'maxBranches', 'maxBranchManagers', 'maxInventoryManagers', 'maxCashiers', 'maxTotalEmployees', 'maxProducts', 'maxBundles',
+]
+const ROLE_LIMIT_KEYS = ['maxBranchManagers', 'maxInventoryManagers', 'maxCashiers']
+const CYCLE_MONTHS = { monthly: 1, quarterly: 3, yearly: 12 }
+const PAYMENT_METHODS = ['Cash', 'Bank Transfer', 'Other']
+const TERM_DEFAULT = 7
+
+export const httpError = (status, message, extra = {}) => Object.assign(new Error(message), { status, ...extra })
+
+const isoDate = (d) => new Date(d).toISOString().slice(0, 10)
+
+// YYYY-MM-DD plus one billing cycle, in UTC. The last day of a period is the day before this.
+export function addCycle(dateStr, cycle) {
+  const d = new Date(`${dateStr}T00:00:00Z`)
+  d.setUTCMonth(d.getUTCMonth() + CYCLE_MONTHS[cycle])
+  return isoDate(d)
+}
+function addDays(dateStr, days) {
+  const d = new Date(`${dateStr}T00:00:00Z`)
+  d.setUTCDate(d.getUTCDate() + days)
+  return isoDate(d)
+}
+const dayBefore = (dateStr) => addDays(dateStr, -1)
+
+// Whole days from a to b (YYYY-MM-DD, UTC).
+const daysBetween = (a, b) => Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86400000)
+
+// ---- Limits and prices ------------------------------------------------------------------
+
+// Input: { maxBranches: 3 | 'unlimited' | {unlimited:true} | {value:3}, ... }
+// Stored: { maxBranches: {value: 3} | {unlimited: true} }. A missing Max Total Employees means no cap.
+export function normalizeLimits(input = {}) {
+  const out = {}
+  for (const key of LIMIT_KEYS) {
+    const raw = input[key]
+    if (raw === undefined || raw === null || raw === '') {
+      if (key === 'maxTotalEmployees') { out[key] = { unlimited: true }; continue }
+      throw httpError(422, `Set a limit for ${key}. Use 0 for not included, or Unlimited.`)
+    }
+    if (raw === 'unlimited' || raw?.unlimited === true) { out[key] = { unlimited: true }; continue }
+    const n = typeof raw === 'object' ? Number(raw.value) : Number(raw)
+    if (!Number.isInteger(n) || n < 0) throw httpError(422, `${key} must be a whole number from 0, or Unlimited.`)
+    out[key] = { value: n }
+  }
+  const total = out.maxTotalEmployees
+  if (!total.unlimited) {
+    for (const key of ROLE_LIMIT_KEYS) {
+      if (!out[key].unlimited && out[key].value > total.value) {
+        throw httpError(422, 'Max Total Employees cannot be smaller than a single role limit.')
+      }
+    }
+  }
+  return out
+}
+
+export function normalizePrice(price, cycle) {
+  const p = Number(price)
+  if (!Number.isFinite(p) || p < 0) throw httpError(422, 'Enter a price of 0 or more.')
+  if (p === 0) return { price: 0, billingCycle: null }
+  if (!CYCLE_MONTHS[cycle]) throw httpError(422, 'Choose Monthly, Quarterly or Yearly for a paid tier.')
+  return { price: p, billingCycle: cycle }
+}
+
+// ---- Tiers ------------------------------------------------------------------------------
+
+const TIER_SELECT = `
+  SELECT
+    t.id, t.name, t.kind, t.tenant_id AS "tenantId", t.description,
+    t.price::float8 AS price, t.billing_cycle AS "billingCycle", t.limits, t.status,
+    t.is_default AS "isDefault", t.white_label AS "whiteLabel", t.provisioning_status AS "provisioningStatus",
+    tn.name AS "companyName", tn.display_id AS "companyRef",
+    (SELECT count(*)::int FROM billing_subscriptions s WHERE s.tier_id = t.id AND s.status IN ('active', 'scheduled')) AS "companiesNow",
+    (SELECT count(*)::int FROM billing_subscriptions s WHERE s.tier_id = t.id) AS "companiesEver",
+    t.created_at AS "createdAt", t.updated_at AS "updatedAt"
+  FROM billing_tiers t
+  LEFT JOIN tenants tn ON tn.id = t.tenant_id
+`
+
+export async function listTiers({ kind = 'standard', status, q } = {}) {
+  const { rows } = await query(
+    `${TIER_SELECT}
+     WHERE t.kind = $1
+       AND ($2::text IS NULL OR t.status = $2)
+       AND ($3::text IS NULL OR t.name ILIKE '%' || $3 || '%' OR COALESCE(tn.name, '') ILIKE '%' || $3 || '%')
+     ORDER BY t.is_default DESC, t.price ASC, t.name ASC`,
+    [kind === 'custom' ? 'custom' : kind === 'enterprise' ? 'enterprise' : 'standard', status || null, q?.trim() || null],
+  )
+  return rows
+}
+
+async function loadTier(client, id) {
+  const { rows } = await client.query(`${TIER_SELECT} WHERE t.id = $1`, [id])
+  return rows[0] || null
+}
+
+async function ensureUniqueStandardName(client, name, exceptId = null) {
+  const { rows } = await client.query(
+    `SELECT 1 FROM billing_tiers WHERE kind = 'standard' AND lower(name) = lower($1) AND ($2::uuid IS NULL OR id <> $2) LIMIT 1`,
+    [name, exceptId],
+  )
+  if (rows.length) throw httpError(409, 'A tier with this name already exists.')
+}
+
+function tierSnapshot(tier) {
+  if (!tier) return null
+  return {
+    name: tier.name, kind: tier.kind, price: tier.price, billingCycle: tier.billingCycle,
+    limits: tier.limits, status: tier.status, isDefault: tier.isDefault,
+  }
+}
+
+export async function createTier(input, actor) {
+  const name = String(input.name || '').trim()
+  if (!name) throw httpError(422, 'Enter a tier name.')
+  const { price, billingCycle } = normalizePrice(input.price, input.billingCycle)
+  const limits = normalizeLimits(input.limits)
+  return withTransaction(async (client) => {
+    await ensureUniqueStandardName(client, name)
+    const { rows: def } = await client.query(`SELECT 1 FROM billing_tiers WHERE is_default LIMIT 1`)
+    const makeDefault = Boolean(input.isDefault) && def.length === 0
+    const { rows } = await client.query(
+      `INSERT INTO billing_tiers (name, kind, description, price, billing_cycle, limits, status, is_default)
+       VALUES ($1, 'standard', $2, $3, $4, $5, $6, $7) RETURNING id`,
+      [name, String(input.description || '').trim(), price, billingCycle, limits, input.status === 'inactive' ? 'inactive' : 'active', makeDefault],
+    )
+    const tier = await loadTier(client, rows[0].id)
+    await audit(client, actor, 'Tier created', 'tier', tier.id, tier.name, null, tierSnapshot(tier))
+    return tier
+  })
+}
+
+export async function updateTier(id, input, actor) {
+  return withTransaction(async (client) => {
+    const old = await loadTier(client, id)
+    if (!old) throw httpError(404, 'Tier not found.')
+    if (old.kind === 'enterprise') throw httpError(409, 'An enterprise license is changed from its license record, not as a tier.')
+    const name = input.name === undefined ? old.name : String(input.name).trim()
+    if (!name) throw httpError(422, 'Enter a tier name.')
+    if (old.kind === 'standard') await ensureUniqueStandardName(client, name, id)
+    const priced = normalizePrice(input.price ?? old.price, input.billingCycle ?? old.billingCycle)
+    const limits = input.limits ? normalizeLimits(input.limits) : old.limits
+    await client.query(
+      `UPDATE billing_tiers SET name = $2, description = COALESCE($3, description), price = $4, billing_cycle = $5,
+         limits = $6, updated_at = now() WHERE id = $1`,
+      [id, name, input.description === undefined ? null : String(input.description).trim(), priced.price, priced.billingCycle, limits],
+    )
+    const tier = await loadTier(client, id)
+    await audit(client, actor, 'Tier edited', 'tier', id, tier.name, tierSnapshot(old), tierSnapshot(tier))
+    return tier
+  })
+}
+
+export async function setTierStatus(id, active, actor) {
+  return withTransaction(async (client) => {
+    const tier = await loadTier(client, id)
+    if (!tier) throw httpError(404, 'Tier not found.')
+    if (tier.kind !== 'standard') throw httpError(409, 'Custom and enterprise tiers are not activated or deactivated.')
+    if (tier.status === (active ? 'active' : 'inactive')) return tier
+    if (!active) {
+      if (tier.companiesNow > 0) {
+        throw httpError(409, `This tier is used by ${tier.companiesNow} compan${tier.companiesNow === 1 ? 'y' : 'ies'} and cannot be deactivated.`)
+      }
+      if (tier.isDefault) throw httpError(409, 'Make another tier the default before you deactivate this one.')
+    }
+    await client.query(`UPDATE billing_tiers SET status = $2, updated_at = now() WHERE id = $1`, [id, active ? 'active' : 'inactive'])
+    const next = await loadTier(client, id)
+    await audit(client, actor, active ? 'Tier activated' : 'Tier deactivated', 'tier', id, tier.name, { status: tier.status }, { status: next.status })
+    return next
+  })
+}
+
+export async function setDefaultTier(id, actor) {
+  return withTransaction(async (client) => {
+    const tier = await loadTier(client, id)
+    if (!tier) throw httpError(404, 'Tier not found.')
+    if (tier.kind !== 'standard' || tier.status !== 'active') throw httpError(409, 'Only an active standard tier can be the default.')
+    if (tier.isDefault) return tier
+    await client.query(`UPDATE billing_tiers SET is_default = false WHERE is_default`)
+    await client.query(`UPDATE billing_tiers SET is_default = true, updated_at = now() WHERE id = $1`, [id])
+    await audit(client, actor, 'Default tier changed', 'tier', id, tier.name, { isDefault: false }, { isDefault: true })
+    return loadTier(client, id)
+  })
+}
+
+export async function deleteTier(id, actor) {
+  return withTransaction(async (client) => {
+    const tier = await loadTier(client, id)
+    if (!tier) throw httpError(404, 'Tier not found.')
+    if (tier.companiesEver > 0) throw httpError(409, 'This tier has company history and can only be deactivated.')
+    if (tier.isDefault) throw httpError(409, 'The default tier cannot be deleted.')
+    await client.query(`DELETE FROM billing_tiers WHERE id = $1`, [id])
+    await audit(client, actor, 'Tier deleted', 'tier', id, tier.name, tierSnapshot(tier), null)
+    return { deleted: true }
+  })
+}
+
+// ---- Companies, plans and subscriptions -------------------------------------------------
+
+async function loadCompany(client, tenantId) {
+  const { rows } = await client.query(`SELECT id, name, display_id AS "ref" FROM tenants WHERE id = $1`, [tenantId])
+  if (!rows[0]) throw httpError(404, 'Company not found.')
+  return rows[0]
+}
+
+const SUB_SELECT = `
+  SELECT s.id, s.tenant_id AS "tenantId", s.tier_id AS "tierId", s.tier_name AS "tierName", s.tier_kind AS "tierKind",
+         s.status, s.starts_at AS "startsAt", s.ends_at AS "endsAt", s.changed_by AS "changedBy", s.created_at AS "createdAt"
+  FROM billing_subscriptions s
+`
+
+async function currentSubscription(client, tenantId, status = 'active') {
+  const { rows } = await client.query(`${SUB_SELECT} WHERE s.tenant_id = $1 AND s.status = $2`, [tenantId, status])
+  return rows[0] || null
+}
+
+// The Upcoming invoice of a subscription is the next billing date. Used to schedule a plan change.
+async function nextBillingDate(client, sub) {
+  const { rows } = await client.query(
+    `SELECT issue_date::text AS "issueDate" FROM billing_invoices
+     WHERE subscription_id = $1 AND status = 'upcoming' ORDER BY issue_date LIMIT 1`,
+    [sub.id],
+  )
+  return rows[0]?.issueDate || null
+}
+
+// Creates the invoices a newly started subscription needs. Free tiers create none (spec 5.5).
+async function startInvoices(client, sub, tier, startsAt, actor) {
+  const type = tier.kind === 'standard' ? 'subscription' : tier.kind
+  if (tier.kind === 'enterprise') {
+    await insertInvoice(client, {
+      sub, tier, type, amount: tier.price, issueDate: startsAt, dueDate: addDays(startsAt, await paymentTerm(client)),
+      periodStart: null, periodEnd: null, status: 'unpaid', items: [{ description: tier.name, amount: tier.price }],
+    })
+    return
+  }
+  if (tier.price <= 0 || !tier.billingCycle) return
+  const issue = startsAt
+  const periodStart = startsAt
+  const periodEnd = dayBefore(addCycle(periodStart, tier.billingCycle))
+  await insertInvoice(client, {
+    sub, tier, type, amount: tier.price, issueDate: issue, dueDate: addDays(issue, await paymentTerm(client)),
+    periodStart, periodEnd, status: 'unpaid',
+    items: [{ description: `${tier.name} (${periodStart} to ${periodEnd})`, amount: tier.price }],
+  })
+  await createUpcoming(client, sub, tier, addCycle(periodStart, tier.billingCycle))
+}
+
+async function createUpcoming(client, sub, tier, periodStart) {
+  if (tier.kind === 'enterprise' || tier.price <= 0 || !tier.billingCycle) return
+  const type = tier.kind === 'standard' ? 'subscription' : tier.kind
+  const periodEnd = dayBefore(addCycle(periodStart, tier.billingCycle))
+  await insertInvoice(client, {
+    sub, tier, type, amount: tier.price, issueDate: periodStart, dueDate: addDays(periodStart, await paymentTerm(client)),
+    periodStart, periodEnd, status: 'upcoming',
+    items: [{ description: `${tier.name} (${periodStart} to ${periodEnd})`, amount: tier.price }],
+  })
+}
+
+async function paymentTerm(client) {
+  const { rows } = await client.query(`SELECT payment_term_days FROM billing_settings WHERE id = 1`)
+  return rows[0]?.payment_term_days ?? TERM_DEFAULT
+}
+
+async function insertInvoice(client, inv) {
+  const { rows } = await client.query(
+    `INSERT INTO billing_invoices (
+       tenant_id, tracking_id, display_id, subscription_id, plan_name, invoice_type, price, source, status,
+       period_start, period_end, issue_date, due_date, billed_at, items, billing_cycle, currency
+     ) VALUES (
+       $1, 'BIL-' || nextval('billing_invoice_seq')::text, 'BIL-' || to_char(now(), 'YYYY') || '-' || lpad(nextval('billing_invoice_seq')::text, 4, '0'),
+       $2, $3, $4, $5, 'billing', $6, $7, $8, $9, $10, $11::date, $12::jsonb, $13, 'PKR'
+     ) RETURNING id, display_id AS "displayId"`,
+    [
+      inv.sub.tenantId, inv.sub.id, inv.tier.name, inv.type, inv.amount, inv.status,
+      inv.periodStart, inv.periodEnd, inv.issueDate, inv.dueDate, inv.issueDate,
+      JSON.stringify(inv.items), inv.tier.billingCycle,
+    ],
+  )
+  const row = rows[0]
+  if (inv.status === 'unpaid') {
+    await queueNotice(client, {
+      tenantId: inv.sub.tenantId, invoiceId: row.id, key: `issued:${row.id}`, template: 'issued',
+      vars: {
+        invoiceId: row.displayId, plan: inv.tier.name,
+        period: inv.periodStart ? `${inv.periodStart} to ${inv.periodEnd}` : 'one-time license',
+        amount: inv.amount, dueDate: inv.dueDate || inv.issueDate,
+      },
+    })
+  }
+  return row
+}
+
+// Starts a subscription on `tier` at `startsAt`. Returns the new subscription row.
+async function activate(client, tenantId, tier, startsAt, status, actor) {
+  const { rows } = await client.query(
+    `INSERT INTO billing_subscriptions (tenant_id, tier_id, tier_name, tier_kind, status, starts_at, changed_by)
+     VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id, tenant_id AS "tenantId"`,
+    [tenantId, tier.id, tier.name, tier.kind, status, startsAt, actor],
+  )
+  return { id: rows[0].id, tenantId: rows[0].tenantId, tierId: tier.id }
+}
+
+// Change a company's plan. Paid plan → scheduled for the next billing date (D7). Free or no plan → now.
+async function assignPlanTx(tenantId, tierId, actor, { startsAt } = {}) {
+  return withTransaction(async (client) => {
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext('billing:' || $1))`, [tenantId])
+    await settleTx(client)
+    const company = await loadCompany(client, tenantId)
+    const tier = await loadTier(client, tierId)
+    if (!tier) throw httpError(404, 'Tier not found.')
+    if (tier.kind === 'standard' && tier.status !== 'active') throw httpError(409, 'This tier is inactive and cannot be assigned.')
+    if (tier.kind !== 'standard' && tier.tenantId !== tenantId) throw httpError(409, 'This custom tier belongs to another company.')
+
+    const current = await currentSubscription(client, tenantId)
+    if (current?.tierId === tier.id) throw httpError(409, 'The company is already on this plan.')
+
+    const scheduled = await currentSubscription(client, tenantId, 'scheduled')
+    if (scheduled) {
+      await client.query(`DELETE FROM billing_invoices WHERE subscription_id = $1 AND status = 'upcoming'`, [scheduled.id])
+      await client.query(`DELETE FROM billing_subscriptions WHERE id = $1`, [scheduled.id])
+    }
+
+    let start = startsAt ? new Date(startsAt) : new Date()
+    let replaces = null
+    if (current) {
+      const currentTier = await loadTier(client, current.tierId)
+      const paid = currentTier && currentTier.price > 0 && currentTier.kind !== 'enterprise'
+      if (paid) {
+        const next = await nextBillingDate(client, current)
+        start = next ? new Date(`${next}T00:00:00Z`) : start
+        replaces = current
+        // Upcoming invoice of the old plan is cancelled (rules R10).
+        await client.query(
+          `UPDATE billing_invoices SET status = 'cancelled', reason = 'Plan changed' WHERE subscription_id = $1 AND status = 'upcoming'`,
+          [current.id],
+        )
+      } else {
+        await client.query(`UPDATE billing_subscriptions SET status = 'ended', ends_at = now() WHERE id = $1`, [current.id])
+      }
+    }
+
+    const startDate = startsAt || replaces ? start.toISOString() : new Date().toISOString()
+    const sub = await activate(client, tenantId, tier, startDate, replaces ? 'scheduled' : 'active', actor)
+    if (!replaces) {
+      await startInvoices(client, { ...sub, tenantId }, tier, isoDate(startDate), actor)
+    }
+    await audit(
+      client, actor, replaces ? 'Plan change scheduled' : 'Plan assigned', 'company', tenantId, company.name,
+      current ? { tier: current.tierName } : null,
+      { tier: tier.name, kind: tier.kind, startsOn: isoDate(startDate) },
+    )
+    await queueNotice(client, {
+      tenantId, key: `plan:${sub.id}`, template: 'plan_changed',
+      vars: { plan: tier.name, effectiveOn: isoDate(startDate) },
+    })
+    return { subscriptionId: sub.id, scheduledFor: replaces ? isoDate(startDate) : null }
+  })
+}
+
+async function createCustomTierTx(tenantId, input, actor) {
+  const { price, billingCycle } = normalizePrice(input.price, input.billingCycle)
+  const limits = normalizeLimits(input.limits)
+  return withTransaction(async (client) => {
+    const company = await loadCompany(client, tenantId)
+    const name = String(input.name || '').trim() || `${company.name} Custom`
+    const { rows } = await client.query(
+      `INSERT INTO billing_tiers (name, kind, tenant_id, description, price, billing_cycle, limits, status)
+       VALUES ($1, 'custom', $2, $3, $4, $5, $6, 'active') RETURNING id`,
+      [name, tenantId, String(input.description || '').trim(), price, billingCycle, limits],
+    )
+    const tier = await loadTier(client, rows[0].id)
+    await audit(client, actor, 'Custom tier created', 'tier', tier.id, `${tier.name} (${company.name})`, null, tierSnapshot(tier))
+    if (input.assignNow) await assignInTx(client, tenantId, tier, actor)
+    return tier
+  })
+}
+
+// Used inside a transaction that already holds the company lock.
+async function assignInTx(client, tenantId, tier, actor) {
+  const current = await currentSubscription(client, tenantId)
+  if (current) {
+    await client.query(`UPDATE billing_subscriptions SET status = 'ended', ends_at = now() WHERE id = $1`, [current.id])
+    await client.query(`UPDATE billing_invoices SET status = 'cancelled', reason = 'Plan changed' WHERE subscription_id = $1 AND status = 'upcoming'`, [current.id])
+  }
+  const today = isoDate(new Date())
+  const sub = await activate(client, tenantId, tier, new Date().toISOString(), 'active', actor)
+  await startInvoices(client, { ...sub, tenantId }, tier, today, actor)
+  await queueNotice(client, { tenantId, key: `plan:${sub.id}`, template: 'plan_changed', vars: { plan: tier.name, effectiveOn: today } })
+  await audit(client, actor, 'Custom plan assigned', 'company', tenantId, tier.name, current ? { tier: current.tierName } : null, { tier: tier.name })
+}
+
+async function createEnterpriseLicenseTx(tenantId, input, actor) {
+  const fee = Number(input.fee)
+  if (!(fee > 0)) throw httpError(422, 'Enter a fee greater than 0.')
+  const licenseName = String(input.licenseName || '').trim()
+  if (!licenseName) throw httpError(422, 'Enter a license name.')
+  const productName = String(input.productName || '').trim()
+  if (!productName) throw httpError(422, 'Enter the white-label product name.')
+  const issuedAt = input.issuedAt ? new Date(input.issuedAt) : new Date()
+  if (Number.isNaN(issuedAt.getTime())) throw httpError(422, 'Choose the issue date and time.')
+  const whiteLabel = {
+    productName,
+    domain: String(input.domain || '').trim(),
+    brandColour: input.brandColour || '#2563eb',
+    environmentNotes: String(input.environmentNotes || '').trim(),
+    logoUrl: input.logoUrl || null,
+  }
+  const provisioning = ['Not started', 'In progress', 'Live'].includes(input.provisioning) ? input.provisioning : 'Not started'
+  // Enterprise limits are always Unlimited (spec 4.2). Their editing is pending (P13).
+  const limits = Object.fromEntries(LIMIT_KEYS.map((key) => [key, { unlimited: true }]))
+  return withTransaction(async (client) => {
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext('billing:' || $1))`, [tenantId])
+    const company = await loadCompany(client, tenantId)
+    const { rows } = await client.query(
+      `INSERT INTO billing_tiers (name, kind, tenant_id, description, price, billing_cycle, limits, status, white_label, provisioning_status)
+       VALUES ($1, 'enterprise', $2, $3, $4, 'one_time', $5, 'active', $6, $7) RETURNING id`,
+      [licenseName, tenantId, whiteLabel.environmentNotes, fee, limits, whiteLabel, provisioning],
+    )
+    const tier = await loadTier(client, rows[0].id)
+    const current = await currentSubscription(client, tenantId)
+    if (current) {
+      await client.query(`UPDATE billing_subscriptions SET status = 'ended', ends_at = now() WHERE id = $1`, [current.id])
+      await client.query(`UPDATE billing_invoices SET status = 'cancelled', reason = 'Plan changed' WHERE subscription_id = $1 AND status = 'upcoming'`, [current.id])
+    }
+    const sub = await activate(client, tenantId, tier, issuedAt.toISOString(), 'active', actor)
+    await startInvoices(client, { ...sub, tenantId }, tier, isoDate(issuedAt), actor)
+    await queueNotice(client, { tenantId, key: `plan:${sub.id}`, template: 'plan_changed', vars: { plan: tier.name, effectiveOn: isoDate(issuedAt) } })
+    await audit(client, actor, 'Enterprise license created', 'tier', tier.id, `${licenseName} (${company.name})`, null, { price: fee, provisioning })
+    return tier
+  })
+}
+
+// Company's plan view for the Subscription tab.
+export async function companyPlan(tenantId) {
+  const { rows: [company] } = await query(`SELECT id, name, display_id AS "ref" FROM tenants WHERE id = $1`, [tenantId])
+  if (!company) throw httpError(404, 'Company not found.')
+  const { rows: current } = await query(
+    `SELECT s.id, s.tier_id AS "tierId", s.tier_name AS "tierName", s.tier_kind AS "tierKind", s.starts_at AS "startsAt",
+            t.price::float8 AS price, t.billing_cycle AS "billingCycle", t.limits, t.white_label AS "whiteLabel",
+            t.provisioning_status AS "provisioningStatus"
+     FROM billing_subscriptions s JOIN billing_tiers t ON t.id = s.tier_id
+     WHERE s.tenant_id = $1 AND s.status = 'active'`,
+    [tenantId],
+  )
+  const { rows: scheduled } = await query(
+    `SELECT s.tier_name AS "tierName", s.starts_at AS "startsAt" FROM billing_subscriptions s
+     WHERE s.tenant_id = $1 AND s.status = 'scheduled'`,
+    [tenantId],
+  )
+  const { rows: history } = await query(
+    `SELECT s.tier_name AS "tierName", s.tier_kind AS "tierKind", s.status, s.starts_at AS "startsAt", s.ends_at AS "endsAt", s.changed_by AS "changedBy"
+     FROM billing_subscriptions s WHERE s.tenant_id = $1 ORDER BY s.starts_at DESC LIMIT 50`,
+    [tenantId],
+  )
+  const { rows: upcoming } = await query(
+    `SELECT display_id AS "displayId", issue_date::text AS "issueDate", due_date::text AS "dueDate", price::float8 AS amount
+     FROM billing_invoices WHERE tenant_id = $1 AND status = 'upcoming' ORDER BY issue_date LIMIT 1`,
+    [tenantId],
+  )
+  return {
+    company,
+    current: current[0] || null,
+    scheduled: scheduled[0] || null,
+    upcomingInvoice: upcoming[0] || null,
+    history,
+  }
+}
+
+// ---- Invoices ---------------------------------------------------------------------------
+
+const INVOICE_SELECT = `
+  SELECT i.id, i.display_id AS "displayId", i.tenant_id AS "tenantId", tn.name AS "companyName", tn.display_id AS "companyRef",
+         i.plan_name AS "planName", i.invoice_type AS "type", i.period_start::text AS "periodStart", i.period_end::text AS "periodEnd",
+         i.issue_date::text AS "issueDate", i.due_date::text AS "dueDate", i.price::float8 AS amount, COALESCE(i.currency, 'PKR') AS currency,
+         i.status, i.paid_at AS "paidAt", i.payment_method AS "paymentMethod", i.payment_reference AS "paymentReference",
+         i.reason, i.items
+  FROM billing_invoices i JOIN tenants tn ON tn.id = i.tenant_id
+`
+
+export async function listInvoices(filters = {}) {
+  await settleBilling()
+  const page = Math.max(1, Number(filters.page) || 1)
+  const limit = filters.all ? 1000 : 10
+  const params = [filters.status || null, filters.type || null, filters.q?.trim() || null, filters.from || null, filters.to || null]
+  const where = `
+    WHERE i.display_id IS NOT NULL
+      AND ($1::text IS NULL OR i.status = $1)
+      AND ($2::text IS NULL OR i.invoice_type = $2)
+      AND ($3::text IS NULL OR i.display_id ILIKE '%' || $3 || '%' OR tn.name ILIKE '%' || $3 || '%' OR tn.display_id ILIKE '%' || $3 || '%')
+      AND ($4::date IS NULL OR i.issue_date >= $4::date)
+      AND ($5::date IS NULL OR i.issue_date <= $5::date)`
+  const { rows: [{ total }] } = await query(
+    `SELECT count(*)::int AS total FROM billing_invoices i JOIN tenants tn ON tn.id = i.tenant_id ${where}`, params,
+  )
+  const { rows } = await query(
+    `${INVOICE_SELECT} ${where} ORDER BY i.issue_date DESC, i.created_at DESC LIMIT $6 OFFSET $7`,
+    [...params, limit, (page - 1) * limit],
+  )
+  return { items: rows, total, page, pageSize: limit }
+}
+
+export async function getInvoice(id) {
+  await settleBilling()
+  const { rows } = await query(`${INVOICE_SELECT} WHERE i.id = $1`, [id])
+  if (!rows[0]) throw httpError(404, 'Invoice not found.')
+  const { rows: history } = await query(
+    `SELECT action, old_value AS "oldValue", new_value AS "newValue", actor, created_at AS "createdAt"
+     FROM billing_audit_log WHERE target_type = 'invoice' AND target_id = $1 ORDER BY created_at DESC`,
+    [id],
+  )
+  return { ...rows[0], history }
+}
+
+async function markPaidTx(id, input, actor) {
+  const method = String(input.method || '')
+  if (!PAYMENT_METHODS.includes(method)) throw httpError(422, 'Choose a payment method.')
+  const paidDate = input.paidDate ? String(input.paidDate) : isoDate(new Date())
+  if (paidDate > isoDate(new Date())) throw httpError(422, 'The paid date cannot be in the future.')
+  return withTransaction(async (client) => {
+    const inv = await lockInvoice(client, id)
+    if (!['unpaid', 'overdue'].includes(inv.status)) throw httpError(409, 'Only an Unpaid or Overdue invoice can be marked as paid.')
+    const reference = String(input.reference || '').trim() || null
+    await client.query(
+      `UPDATE billing_invoices SET status = 'paid', paid_at = $2::date, payment_method = $3, payment_reference = $4 WHERE id = $1`,
+      [id, paidDate, method, reference],
+    )
+    await queueNotice(client, { tenantId: inv.tenant_id, invoiceId: id, key: `paid:${id}`, template: 'paid', vars: { invoiceId: inv.display_id, amount: inv.price, paidDate } })
+    await audit(client, actor, 'Invoice marked paid', 'invoice', id, inv.display_id, { status: inv.status }, { status: 'paid', method, paidDate, reference })
+    return { id, status: 'paid' }
+  })
+}
+
+async function markUnpaidTx(id, input, actor) {
+  const reason = String(input.reason || '').trim()
+  if (!reason) throw httpError(422, 'Enter a reason.')
+  return withTransaction(async (client) => {
+    const inv = await lockInvoice(client, id)
+    if (inv.status !== 'paid') throw httpError(409, 'Only a Paid invoice can be marked as unpaid.')
+    const today = isoDate(new Date())
+    const next = inv.due_text && inv.due_text < today ? 'overdue' : 'unpaid'
+    await client.query(
+      `UPDATE billing_invoices SET status = $2, paid_at = NULL, payment_method = NULL, payment_reference = NULL, reason = $3 WHERE id = $1`,
+      [id, next, reason],
+    )
+    await audit(client, actor, 'Invoice marked unpaid', 'invoice', id, inv.display_id, { status: 'paid' }, { status: next, reason })
+    return { id, status: next }
+  })
+}
+
+async function cancelInvoiceTx(id, input, actor) {
+  const reason = String(input.reason || '').trim()
+  if (!reason) throw httpError(422, 'Enter a reason.')
+  return withTransaction(async (client) => {
+    const inv = await lockInvoice(client, id)
+    if (inv.status === 'paid') throw httpError(409, 'A paid invoice cannot be cancelled.')
+    if (inv.status === 'cancelled') throw httpError(409, 'This invoice is already cancelled.')
+    await client.query(`UPDATE billing_invoices SET status = 'cancelled', reason = $2 WHERE id = $1`, [id, reason])
+    await queueNotice(client, { tenantId: inv.tenant_id, invoiceId: id, key: `cancelled:${id}`, template: 'cancelled', vars: { invoiceId: inv.display_id, amount: inv.price, reason } })
+    await audit(client, actor, 'Invoice cancelled', 'invoice', id, inv.display_id, { status: inv.status }, { status: 'cancelled', reason })
+    return { id, status: 'cancelled' }
+  })
+}
+
+async function createManualInvoiceTx(input, actor) {
+  const amount = Number(input.amount)
+  if (!(amount > 0)) throw httpError(422, 'Enter an amount greater than 0.')
+  const issue = String(input.issueDate || isoDate(new Date()))
+  const due = String(input.dueDate || '')
+  if (!due || due < issue) throw httpError(422, 'The due date must be on or after the issue date.')
+  const description = String(input.description || 'Manual invoice').trim()
+  return withTransaction(async (client) => {
+    const company = await loadCompany(client, input.tenantId)
+    const today = isoDate(new Date())
+    const status = issue <= today ? 'unpaid' : 'upcoming'
+    const { rows } = await client.query(
+      `INSERT INTO billing_invoices (tenant_id, tracking_id, display_id, plan_name, invoice_type, price, source, status, issue_date, due_date, billed_at, items, currency)
+       VALUES ($1, 'BIL-' || nextval('billing_invoice_seq')::text,
+               'BIL-' || to_char(now(), 'YYYY') || '-' || lpad(nextval('billing_invoice_seq')::text, 4, '0'),
+               'Manual', 'manual', $2, 'billing', $3, $4::date, $5::date, $4::date, $6::jsonb, 'PKR')
+       RETURNING id, display_id AS "displayId"`,
+      [company.id, amount, status, issue, due, JSON.stringify([{ description, amount }])],
+    )
+    if (status === 'unpaid') {
+      await queueNotice(client, { tenantId: company.id, invoiceId: rows[0].id, key: `issued:${rows[0].id}`, template: 'issued', vars: { invoiceId: rows[0].displayId, plan: 'Manual', period: 'one-time', amount, dueDate: due } })
+    }
+    await audit(client, actor, 'Manual invoice created', 'invoice', rows[0].id, rows[0].displayId, null, { company: company.name, amount, status })
+    return rows[0]
+  })
+}
+
+async function lockInvoice(client, id) {
+  const { rows } = await client.query(
+    `SELECT *, to_char(due_date, 'YYYY-MM-DD') AS due_text FROM billing_invoices WHERE id = $1 FOR UPDATE`,
+    [id],
+  )
+  if (!rows[0]) throw httpError(404, 'Invoice not found.')
+  return rows[0]
+}
+
+// ---- Status job ------------------------------------------------------------------------
+// Runs on reads and before billing actions (rules R2). Moves Upcoming→Unpaid on the issue date,
+// Unpaid→Overdue after the due date, and starts scheduled plan changes that are due.
+async function settleBillingTx(now = new Date()) {
+  return withTransaction(async (client) => {
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext('billing:settle'))`)
+    await settleTx(client, now)
+  })
+}
+
+async function settleTx(client, now = new Date()) {
+  const today = isoDate(now)
+  // 1. Scheduled plan changes whose start has come.
+  for (;;) {
+    const { rows } = await client.query(
+      `SELECT s.id, s.tenant_id AS "tenantId", s.tier_id AS "tierId", s.starts_at AS "startsAt"
+       FROM billing_subscriptions s WHERE s.status = 'scheduled' AND s.starts_at <= $1
+       ORDER BY s.starts_at LIMIT 1 FOR UPDATE SKIP LOCKED`,
+      [now],
+    )
+    if (!rows.length) break
+    const s = rows[0]
+    await client.query(`UPDATE billing_subscriptions SET status = 'ended', ends_at = $2 WHERE tenant_id = $1 AND status = 'active'`, [s.tenantId, s.startsAt])
+    await client.query(`UPDATE billing_subscriptions SET status = 'active' WHERE id = $1`, [s.id])
+    const tier = await loadTier(client, s.tierId)
+    await startInvoices(client, { id: s.id, tenantId: s.tenantId }, tier, isoDate(s.startsAt), 'system')
+  }
+  // 2. Upcoming invoices whose issue date has come become Unpaid, and the next period is created.
+  const { rows: due } = await client.query(
+    `SELECT i.id, i.subscription_id AS "subscriptionId", i.period_end::text AS "periodEnd", i.tenant_id AS "tenantId",
+            i.display_id AS "displayId", i.plan_name AS plan, i.price::float8 AS amount, i.due_date::text AS "dueDate",
+            i.period_start::text AS "periodStart"
+     FROM billing_invoices i WHERE i.status = 'upcoming' AND i.issue_date <= $1::date`,
+    [today],
+  )
+  for (const inv of due) {
+    await client.query(`UPDATE billing_invoices SET status = 'unpaid' WHERE id = $1`, [inv.id])
+    await queueNotice(client, {
+      tenantId: inv.tenantId, invoiceId: inv.id, key: `issued:${inv.id}`, template: 'issued',
+      vars: { invoiceId: inv.displayId, plan: inv.plan, period: `${inv.periodStart} to ${inv.periodEnd}`, amount: inv.amount, dueDate: inv.dueDate },
+    })
+    const { rows: subs } = await client.query(
+      `SELECT s.id, s.tenant_id AS "tenantId", s.tier_id AS "tierId" FROM billing_subscriptions s
+       WHERE s.id = $1 AND s.status = 'active'`,
+      [inv.subscriptionId],
+    )
+    if (!subs.length) continue
+    const tier = await loadTier(client, subs[0].tierId)
+    await createUpcoming(client, subs[0], tier, addDays(inv.periodEnd, 1))
+  }
+  // 3. Unpaid invoices past their due date become Overdue.
+  await client.query(`UPDATE billing_invoices SET status = 'overdue' WHERE status = 'unpaid' AND due_date < $1::date`, [today])
+
+  // 4. Reminders (spec 6.1): 7 and 1 days before due, due today, and overdue on day 1, 7 and 14 (3 in total).
+  const { rows: open } = await client.query(
+    `SELECT i.id, i.tenant_id AS "tenantId", i.display_id AS "displayId", i.plan_name AS plan, i.price::float8 AS amount,
+            i.due_date::text AS "dueDate", i.status
+     FROM billing_invoices i WHERE i.status IN ('unpaid', 'overdue') AND i.display_id IS NOT NULL AND i.due_date IS NOT NULL`,
+  )
+  for (const i of open) {
+    const diff = daysBetween(today, i.dueDate)
+    let key = null
+    let template = null
+    if (i.status === 'unpaid' && (diff === 7 || diff === 1)) { template = 'upcoming'; key = `upcoming:${i.id}:${diff}` }
+    else if (i.status === 'unpaid' && diff === 0) { template = 'due_today'; key = `due:${i.id}` }
+    else if (i.status === 'overdue' && [1, 7, 14].includes(-diff)) { template = 'overdue'; key = `overdue:${i.id}:${-diff}` }
+    if (key) {
+      await queueNotice(client, {
+        tenantId: i.tenantId, invoiceId: i.id, key, template,
+        vars: { invoiceId: i.displayId, plan: i.plan, amount: i.amount, dueDate: i.dueDate },
+      })
+    }
+  }
+}
+
+// ---- Settings and audit ----------------------------------------------------------------
+
+export async function getSettings() {
+  const { rows } = await query(
+    `SELECT currency, payment_term_days AS "paymentTermDays", support_email AS "supportEmail", support_phone AS "supportPhone"
+     FROM billing_settings WHERE id = 1`,
+  )
+  return rows[0]
+}
+
+export async function updateSettings(input, actor) {
+  const old = await getSettings()
+  const days = input.paymentTermDays === undefined ? old.paymentTermDays : Number(input.paymentTermDays)
+  if (!Number.isInteger(days) || days < 0 || days > 90) throw httpError(422, 'Payment term must be a whole number of days from 0 to 90.')
+  const email = input.supportEmail === undefined ? old.supportEmail : String(input.supportEmail).trim()
+  const phone = input.supportPhone === undefined ? old.supportPhone : String(input.supportPhone).trim()
+  if (email && !/^\S+@\S+\.\S+$/.test(email)) throw httpError(422, 'Enter a valid support email.')
+  return withTransaction(async (client) => {
+    await client.query(
+      `UPDATE billing_settings SET payment_term_days = $1, support_email = $2, support_phone = $3, updated_at = now() WHERE id = 1`,
+      [days, email, phone],
+    )
+    const next = { ...old, paymentTermDays: days, supportEmail: email, supportPhone: phone }
+    await audit(client, actor, 'Billing settings changed', 'settings', '1', 'Billing settings', old, next)
+    return next
+  })
+}
+
+export async function listAudit({ page = 1 } = {}) {
+  const limit = 50
+  const offset = (Math.max(1, Number(page)) - 1) * limit
+  const { rows } = await query(
+    `SELECT id, actor, action, target_type AS "targetType", target_id AS "targetId", target_label AS "targetLabel",
+            old_value AS "oldValue", new_value AS "newValue", created_at AS "createdAt"
+     FROM billing_audit_log ORDER BY created_at DESC LIMIT $1 OFFSET $2`,
+    [limit, offset],
+  )
+  return rows
+}
+
+export async function audit(client, actor, action, targetType, targetId, targetLabel, oldValue, newValue) {
+  await client.query(
+    `INSERT INTO billing_audit_log (actor, action, target_type, target_id, target_label, old_value, new_value)
+     VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb)`,
+    [actor || 'system', action, targetType, targetId ? String(targetId) : null, targetLabel || '', oldValue == null ? null : JSON.stringify(oldValue), newValue == null ? null : JSON.stringify(newValue)],
+  )
+}
+
+// Each exported operation sends its queued emails after the database change has committed.
+const withEmails = (fn) => async (...args) => {
+  const result = await fn(...args)
+  await dispatchPending()
+  return result
+}
+export const assignPlan = withEmails(assignPlanTx)
+export const createCustomTier = withEmails(createCustomTierTx)
+export const createEnterpriseLicense = withEmails(createEnterpriseLicenseTx)
+export const markPaid = withEmails(markPaidTx)
+export const markUnpaid = withEmails(markUnpaidTx)
+export const cancelInvoice = withEmails(cancelInvoiceTx)
+export const createManualInvoice = withEmails(createManualInvoiceTx)
+export const settleBilling = withEmails(settleBillingTx)
+
+// Starts the status and reminder job: once at boot, then hourly. Reads also run it, so it stays current.
+export function startBillingJob(intervalMs = 60 * 60 * 1000) {
+  const run = () => settleBilling().catch((err) => console.error("[billing] status job failed:", err.message))
+  run()
+  return setInterval(run, intervalMs)
+}
+
+// Plan per company, with live usage, for the B2B Accounts and Subscription screens.
+export async function listAssignments() {
+  await settleBilling()
+  const { rows } = await query(
+    `SELECT s.id, s.tenant_id AS "tenantId", s.tier_id AS "tierId", s.tier_name AS "tierName", s.tier_kind AS "tierKind",
+            s.status, s.starts_at AS "startsAt", s.ends_at AS "endsAt", s.changed_by AS "changedBy"
+     FROM billing_subscriptions s WHERE s.status IN ('active', 'scheduled') OR s.tenant_id IN (SELECT tenant_id FROM billing_subscriptions)
+     ORDER BY s.starts_at DESC`,
+  )
+  const { usageFor } = await import('./billing.usage.js')
+  const byTenant = {}
+  for (const r of rows) {
+    if (!byTenant[r.tenantId]) byTenant[r.tenantId] = { active: null, scheduled: null, history: [] }
+    const slot = byTenant[r.tenantId]
+    if (r.status === 'active') slot.active = r
+    if (r.status === 'scheduled') slot.scheduled = r
+    slot.history.push(r)
+  }
+  const out = {}
+  for (const [tenantId, slot] of Object.entries(byTenant)) {
+    out[tenantId] = {
+      tierId: slot.active?.tierId || null,
+      startedAt: slot.active ? isoDate(slot.active.startsAt) : null,
+      nextBillingDate: null,
+      pending: slot.scheduled ? { tierId: slot.scheduled.tierId, effectiveOn: isoDate(slot.scheduled.startsAt) } : null,
+      usage: slot.active ? await usageFor(tenantId) : {},
+      history: slot.history.map((h) => ({
+        at: String(h.startsAt).slice(0, 16).replace('T', ' '), by: h.changedBy || 'System', from: '', to: h.tierName,
+        tierId: h.tierId, effectiveOn: isoDate(h.startsAt), status: h.status,
+      })),
+    }
+  }
+  const { rows: next } = await query(
+    `SELECT i.tenant_id AS "tenantId", min(i.issue_date)::text AS "nextDate" FROM billing_invoices i
+     WHERE i.status = 'upcoming' GROUP BY i.tenant_id`,
+  )
+  for (const n of next) if (out[n.tenantId]) out[n.tenantId].nextBillingDate = n.nextDate
+  return out
+}
+
+// Manual reminder (spec 5.4): sends the email for the invoice's current state now.
+async function sendReminderTx(id, actor) {
+  return withTransaction(async (client) => {
+    const inv = await lockInvoice(client, id)
+    if (!['unpaid', 'overdue'].includes(inv.status)) throw httpError(409, 'A reminder can only be sent for an Unpaid or Overdue invoice.')
+    await queueNotice(client, {
+      tenantId: inv.tenant_id, invoiceId: id, key: `manual:${id}:${Date.now()}`,
+      template: inv.status === 'overdue' ? 'overdue' : 'upcoming',
+      vars: { invoiceId: inv.display_id, plan: inv.plan_name, amount: inv.price, dueDate: inv.due_date ? String(inv.due_date).slice(0, 10) : '' },
+    })
+    await audit(client, actor, 'Reminder sent', 'invoice', id, inv.display_id, null, { status: inv.status })
+    return { queued: true }
+  })
+}
+export const sendReminder = withEmails(sendReminderTx)

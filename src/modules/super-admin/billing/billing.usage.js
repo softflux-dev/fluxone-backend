@@ -1,0 +1,166 @@
+// Live usage and limit checks (spec 2, 8). Usage is counted from the records every time, never stored.
+import { query } from '../../../config/db.js'
+import { queueNotice, dispatchPending } from './billing.notify.js'
+
+export const USAGE_LABELS = {
+  maxBranches: 'branches',
+  maxBranchManagers: 'branch managers',
+  maxInventoryManagers: 'inventory managers',
+  maxCashiers: 'cashiers',
+  maxTotalEmployees: 'employees',
+  maxProducts: 'products',
+  maxBundles: 'bundles',
+}
+const ROLE_KEY = { branch_manager: 'maxBranchManagers', inventory_manager: 'maxInventoryManagers', cashier: 'maxCashiers' }
+
+// The active plan's limits, or null when the company has no plan yet.
+export async function activeLimits(tenantId, db = query) {
+  const { rows } = await db(
+    `SELECT t.id AS "tierId", t.name AS "plan", t.limits FROM billing_subscriptions s
+     JOIN billing_tiers t ON t.id = s.tier_id WHERE s.tenant_id = $1 AND s.status = 'active'`,
+    [tenantId],
+  )
+  return rows[0] || null
+}
+
+// Counts per rule: active branches; active employees per role; products (a variant counts once: its
+// children are not counted); bundles. Local Admin and Company Admin are not counted (D8).
+export async function usageFor(tenantId, db = query) {
+  const [branches, roles, products] = await Promise.all([
+    db(`SELECT count(*)::int AS n FROM branches WHERE tenant_id = $1 AND status = 'open'`, [tenantId]),
+    db(
+      `SELECT r.slug, count(*)::int AS n FROM users u JOIN roles r ON r.id = u.role_id
+       WHERE u.tenant_id = $1 AND u.is_active = true AND r.slug IN ('branch_manager', 'inventory_manager', 'cashier')
+       GROUP BY r.slug`,
+      [tenantId],
+    ),
+    db(
+      `SELECT count(*) FILTER (WHERE type = 'bundle')::int AS bundles,
+              count(*) FILTER (WHERE type <> 'bundle' AND parent_id IS NULL)::int AS products
+       FROM products WHERE tenant_id = $1 AND status = 'active'`,
+      [tenantId],
+    ),
+  ])
+  const byRole = Object.fromEntries(roles.rows.map((r) => [r.slug, r.n]))
+  const usage = {
+    maxBranches: branches.rows[0].n,
+    maxBranchManagers: byRole.branch_manager || 0,
+    maxInventoryManagers: byRole.inventory_manager || 0,
+    maxCashiers: byRole.cashier || 0,
+    maxProducts: products.rows[0].products,
+    maxBundles: products.rows[0].bundles,
+  }
+  usage.maxTotalEmployees = usage.maxBranchManagers + usage.maxInventoryManagers + usage.maxCashiers
+  return usage
+}
+
+export function limitView(stored) {
+  if (!stored) return null
+  return stored.unlimited ? { unlimited: true } : { value: stored.value }
+}
+
+const ROLE_LIMIT = { branch_manager: 'maxBranchManagers', inventory_manager: 'maxInventoryManagers', cashier: 'maxCashiers' }
+
+// Staff by role. Roles without a limit (delivery, production, website) are not counted.
+export async function assertRoleWithinLimit(tenantId, role, delta = 1, db = query) {
+  const key = ROLE_LIMIT[role]
+  if (key) await assertWithinLimit(tenantId, key, delta, db)
+}
+
+// Throws 403 PLAN_LIMIT when adding `delta` would go over the limit for `key`.
+// No plan yet: nothing is enforced (see the report: companies without a plan).
+export async function assertWithinLimit(tenantId, key, delta = 1, db = query) {
+  const plan = await activeLimits(tenantId, db)
+  if (!plan) return
+  await assertNotOverLimitBlocked(tenantId, db)
+  const checks = [key]
+  if (key in ROLE_KEY) checks.push('maxTotalEmployees')
+  const usage = await usageFor(tenantId, db)
+  for (const k of checks) {
+    const limit = plan.limits[k]
+    if (!limit) {
+      if (k !== 'maxTotalEmployees') throw planError(k, 0, usage[k] ?? 0, plan.plan)
+      continue
+    }
+    if (limit.unlimited) continue
+    const max = Number(limit.value)
+    const used = usage[k] ?? 0
+    if (used + delta > max) throw planError(k, max, used, plan.plan)
+    // Warnings at 80% and 100% (D19), once per limit per day. Queued here and sent after commit.
+    if (max > 0 && (used + delta) / max >= 0.8) {
+      const level = used + delta >= max ? 100 : 80
+      const today = new Date().toISOString().slice(0, 10)
+      await db(
+        `INSERT INTO billing_notifications (tenant_id, template, vars, dedupe_key)
+         VALUES ($1, 'usage_warning', $2::jsonb, $3) ON CONFLICT (dedupe_key) DO NOTHING`,
+        [tenantId, JSON.stringify({ used: used + delta, limit: max, percent: level, item: USAGE_LABELS[k], plan: plan.plan }), `usage:${tenantId}:${k}:${level}:${today}`],
+      )
+      await dispatchPending()
+    }
+  }
+}
+
+function planError(key, max, used, plan) {
+  const label = USAGE_LABELS[key]
+  const err = new Error(
+    max === 0
+      ? `Your plan (${plan}) does not include ${label}. Contact support to upgrade.`
+      : `Your plan allows ${max} ${label}. Contact support to upgrade.`,
+  )
+  err.status = 403
+  err.code = 'PLAN_LIMIT'
+  err.limitKey = key
+  return err
+}
+
+export { queueNotice }
+
+// Spec 8 (48-hour rule). A key over its limit is recorded with the time it was first seen. Once that
+// is 48 hours old, the company cannot add new items until it is back within limits. Editing and
+// removing items stay allowed so the company can fix it.
+export const OVER_LIMIT_HOURS = 48
+
+export async function overLimitState(tenantId, db = query) {
+  const plan = await activeLimits(tenantId, db)
+  if (!plan) {
+    await db('DELETE FROM billing_over_limit WHERE tenant_id = $1', [tenantId])
+    return { keys: [], blocked: false, hoursLeft: null }
+  }
+  const usage = await usageFor(tenantId, db)
+  const over = Object.entries(plan.limits)
+    .filter(([k, l]) => l && !l.unlimited && (usage[k] ?? 0) > Number(l.value))
+    .map(([k]) => k)
+  if (over.length) {
+    await db(
+      `INSERT INTO billing_over_limit (tenant_id, limit_key)
+       SELECT $1, k FROM unnest($2::text[]) AS k ON CONFLICT DO NOTHING`,
+      [tenantId, over],
+    )
+  }
+  await db(
+    `DELETE FROM billing_over_limit WHERE tenant_id = $1 AND NOT (limit_key = ANY($2::text[]))`,
+    [tenantId, over],
+  )
+  const { rows } = await db(
+    `SELECT limit_key AS key, first_seen_at AS "since" FROM billing_over_limit WHERE tenant_id = $1 ORDER BY first_seen_at`,
+    [tenantId],
+  )
+  const oldest = rows[0]?.since ? new Date(rows[0].since) : null
+  const hoursOver = oldest ? (Date.now() - oldest.getTime()) / 3600000 : 0
+  return {
+    keys: rows.map((r) => ({ key: r.key, label: USAGE_LABELS[r.key], since: r.since })),
+    blocked: hoursOver >= OVER_LIMIT_HOURS,
+    hoursLeft: oldest ? Math.max(0, Math.ceil(OVER_LIMIT_HOURS - hoursOver)) : null,
+  }
+}
+
+export async function assertNotOverLimitBlocked(tenantId, db = query) {
+  const state = await overLimitState(tenantId, db)
+  if (state.blocked) {
+    const err = new Error('Your company is over its plan limit for more than 48 hours, so new items cannot be added. Remove items to get back within the limit, or contact support.')
+    err.status = 403
+    err.code = 'PLAN_OVER_LIMIT_BLOCKED'
+    throw err
+  }
+  return state
+}

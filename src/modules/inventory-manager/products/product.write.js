@@ -1,3 +1,4 @@
+import { assertWithinLimit } from '../../super-admin/billing/billing.usage.js'
 import crypto from 'crypto'
 import { purchasePriceUpdate } from './purchasePriceUpdate.js'
 import { tenantClientQuery, tenantQuery, withTransaction } from '../../../config/db.js'
@@ -1145,6 +1146,8 @@ export async function createVariantProduct(tenantId, payload) {
   if (!payload.branchId) throw httpError(422, 'branchId is required to create a product')
   const variants = Array.isArray(payload.variants) ? payload.variants : []
   if (!variants.length) throw httpError(422, 'Variant products require at least one combination')
+  // A variant product counts as one product (spec 2).
+  await assertWithinLimit(tenantId, 'maxProducts')
 
   try {
     const catalogMap = new Map()
@@ -1328,6 +1331,7 @@ export async function createProduct(tenantId, payload) {
     return createVariantProduct(tenantId, payload)
   }
 
+  await assertWithinLimit(tenantId, payload.type === 'bundle' ? 'maxBundles' : 'maxProducts')
   try {
     return await withTransaction(async (client) => {
       if (payload.categoryId || payload.subcategoryId) {
