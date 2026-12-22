@@ -1,3 +1,4 @@
+import { DASHBOARD_PRODUCTS_SQL, STOCK_COUNTS_SQL } from '../../dashboardStock.sql.js'
 import { tenantQuery } from '../../../config/db.js'
 
 export async function getOverviewKpis(tenantId, { branchId = null } = {}) {
@@ -36,17 +37,7 @@ export async function getOverviewKpis(tenantId, { branchId = null } = {}) {
             AND type IS DISTINCT FROM 'variant'
             AND ($2::uuid IS NULL OR branch_id = $2)
         ) AS "totalItems",
-        (
-          SELECT count(*)::int FROM products
-          WHERE tenant_id = $1 AND status = 'active' AND type IS DISTINCT FROM 'variant' AND quantity <= 0
-            AND ($2::uuid IS NULL OR branch_id = $2)
-        ) AS "outOfStock",
-        (
-          SELECT count(*)::int FROM products
-          WHERE tenant_id = $1 AND status = 'active' AND type IS DISTINCT FROM 'variant' AND quantity > 0
-            AND quantity <= reorder_point
-            AND ($2::uuid IS NULL OR branch_id = $2)
-        ) AS "lowStock",
+        stock.*,
         (
           SELECT count(*)::int FROM stock_requests sr
           JOIN products p ON p.id = sr.product_id AND p.tenant_id = sr.tenant_id
@@ -65,6 +56,7 @@ export async function getOverviewKpis(tenantId, { branchId = null } = {}) {
             AND (daily_price_updated_on IS NULL OR daily_price_updated_on < CURRENT_DATE)
             AND ($2::uuid IS NULL OR branch_id = $2)
         ) AS "priceReviewsPending"
+      FROM (${STOCK_COUNTS_SQL}) stock
     `,
     [branchId || null],
   )
@@ -91,11 +83,7 @@ export async function listStockAlerts(tenantId, { page = 1, limit = 8, branchId 
           CASE WHEN p.quantity <= 0 THEN 0 ELSE 1 END AS severity_rank,
           'stock' AS source,
           NULL::timestamptz AS "createdAt"
-        FROM products p
-        WHERE p.tenant_id = $1
-          AND p.status = 'active'
-          AND p.type IS DISTINCT FROM 'variant'
-          AND ($2::uuid IS NULL OR p.branch_id = $2)
+        ${DASHBOARD_PRODUCTS_SQL}
           AND (p.quantity <= 0 OR p.quantity <= p.reorder_point)
       ),
       request_alerts AS (

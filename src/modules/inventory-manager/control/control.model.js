@@ -4,6 +4,7 @@ import { notifyInventoryManagersOfDailyItemOutOfStock } from '../../notification
 import { supersedePendingPriceChanges } from '../pricing-approvals/pricing.model.js'
 import { broadcastSyncRequired } from '../../sync/syncHub.js'
 import { syncOpenLayersToPrice } from './layerPrice.js'
+import { purchasePriceUpdate } from '../products/purchasePriceUpdate.js'
 import {
   applyPriceLayersForMovement,
   shouldKeepExistingStockPrice,
@@ -1606,7 +1607,7 @@ export async function updateDailyPrice(
               THEN selling_price
             ELSE last_selling_price
           END,
-          purchase_price = COALESCE($3::numeric, purchase_price),
+          ${purchasePriceUpdate(3)},
           selling_price = COALESCE($4::numeric, selling_price),
           daily_price_updated_on = CURRENT_DATE,
           updated_at = now()

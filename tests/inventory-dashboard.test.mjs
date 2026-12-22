@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { after } from 'node:test'
 import { pool } from '../src/config/db.js'
 import { listStockAlerts, getOverviewKpis } from '../src/modules/inventory-manager/dashboard/dashboard.model.js'
-import { getBranchStockHealth } from '../src/modules/branch-manager/dashboard/dashboard.model.js'
+import { getBranchStockHealth, getInventoryStatusChart } from '../src/modules/branch-manager/dashboard/dashboard.model.js'
 
 const TENANT = '33333333-3333-3333-3333-333333333333'
 const rnd = () => Math.random().toString(36).slice(2, 8)
@@ -58,16 +58,19 @@ test('overview: stock-health counts for the branch', async () => {
   } finally { await cleanup(s) }
 })
 
-test('branch stock health: out/low from branch_inventory, open requests and oldest age', async () => {
+test('branch stock health: product counts despite missing or stale branch inventory, open requests and oldest age', async () => {
   const s = await setup()
   try {
     await pool.query(
-      `INSERT INTO branch_inventory (tenant_id, branch_id, product_id, quantity) VALUES ($1,$2,$3,0),($1,$2,$4,3)`,
-      [TENANT, s.branchId, s.out, s.low],
+      `INSERT INTO branch_inventory (tenant_id, branch_id, product_id, quantity) VALUES ($1,$2,$3,50),($1,$2,$4,0)`,
+      [TENANT, s.branchId, s.low, s.ok],
     )
     const h = await getBranchStockHealth(TENANT, s.branchId)
     assert.equal(h.outOfStock, 1)
     assert.equal(h.lowStock, 1)
+    const chart = await getInventoryStatusChart(TENANT, { branchId: s.branchId })
+    assert.equal(chart.total, 3)
+    assert.deepEqual(chart.items.map(i => i.status), ['red', 'yellow', 'green'])
     assert.equal(h.openStockRequests, 1)
     assert.ok(h.oldestOpenRequestAgeSeconds >= 0)
     assert.equal(h.purchaseOrdersAwaitingApproval, 0)
@@ -113,6 +116,8 @@ test('variant parent (no own stock) is not counted as out of stock or listed as 
   try {
     const k = await getOverviewKpis(TENANT, { branchId: s.branchId })
     assert.equal(k.outOfStock, 1, 'only the real out-of-stock item counts')
+    const h = await getBranchStockHealth(TENANT, s.branchId)
+    assert.equal(h.outOfStock, k.outOfStock)
     const res = await listStockAlerts(TENANT, { branchId: s.branchId, limit: 50 })
     assert.equal(res.items.some((i) => i.name === 'Variant parent'), false)
   } finally {

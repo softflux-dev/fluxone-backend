@@ -1,4 +1,5 @@
 import crypto from 'crypto'
+import { purchasePriceUpdate } from './purchasePriceUpdate.js'
 import { tenantClientQuery, tenantQuery, withTransaction } from '../../../config/db.js'
 import { MOVEMENT_TYPES, PRODUCT_STATUS, PRODUCT_TYPES } from '../../../config/constants.js'
 import { generateBarcodeValue, generateItemCode } from '../../../utils/barcode.util.js'
@@ -1603,7 +1604,7 @@ async function syncVariantChildrenInTx(
       name = $3,
       item_code = $4,
       barcode = $5,
-      purchase_price = $6,
+      ${purchasePriceUpdate(6)},
       last_selling_price = CASE
         WHEN selling_price IS DISTINCT FROM $7::numeric THEN selling_price
         ELSE last_selling_price
@@ -1907,7 +1908,7 @@ export async function updateProduct(tenantId, id, payload, { branchId = null } =
           END,
           selling_price = $${paramIndex}::numeric`)
         } else if (payloadKey === 'purchasePrice') {
-          setClauses.push(`purchase_price = $${paramIndex}::numeric`)
+          setClauses.push(purchasePriceUpdate(paramIndex))
         } else if (payloadKey === 'discountPercent') {
           setClauses.push(`discount_percent = $${paramIndex}::numeric`)
         } else if (payloadKey === 'profitPercent') {
