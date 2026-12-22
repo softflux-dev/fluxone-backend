@@ -211,6 +211,9 @@ export async function createCompany(req, res) {
 export async function updateCompany(req, res) {
   const b = req.validated.body
   const { id } = req.validated.params
+  const adminImageFile = req.file
+  const adminImage = resolveUploadUrl(adminImageFile)
+  if (adminImageFile && !adminImage) return fail(res, 'Could not save the company admin photo.', 422)
   try {
     let result
     const company = await withTransaction(async (client) => {
@@ -245,6 +248,7 @@ export async function updateCompany(req, res) {
       adminDiff('Admin email', before.admin.email, b.adminEmail)
       adminDiff('Admin phone', before.admin.phone, b.adminPhone)
       adminDiff('Designation', before.admin.designation, b.adminDesignation)
+      if (adminImage) adminDiff('Admin profile photo', before.admin.image, adminImage)
       if (!changed.length) return before
 
       // Currency changes only affect new activity; existing transactions keep their currency.
@@ -253,8 +257,8 @@ export async function updateCompany(req, res) {
         [id, b.name.replace(/\s+/g, ' ').trim(), b.industry, b.country, b.state, b.city, b.address, b.description, b.currency],
       )
       await run(
-        `UPDATE users SET full_name=$2, email=$3, phone=NULLIF($4,''), designation=NULLIF($5,'') WHERE id=$1`,
-        [before.admin.id, b.adminName, b.adminEmail, b.adminPhone, b.adminDesignation],
+        `UPDATE users SET full_name=$2, email=$3, phone=NULLIF($4,''), designation=NULLIF($5,''), image_url=COALESCE($6,image_url) WHERE id=$1`,
+        [before.admin.id, b.adminName, b.adminEmail, b.adminPhone, b.adminDesignation, adminImage],
       )
       const effect = emailChanged
         ? ' Company Admin signed out everywhere; old and new email addresses notified.'

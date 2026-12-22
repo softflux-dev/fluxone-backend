@@ -93,7 +93,7 @@ export function mapCompany(r) {
     state: company.state || '',
     city: company.city || '',
     address: company.address || '',
-    admin: { id: adminId, ref: adminRef || null, name: adminName, email: adminEmail, phone: adminPhone || '', designation: adminDesignation || '', image: adminImage || null },
+    admin: { id: adminId, ref: adminRef || null, name: adminName, email: adminEmail, phone: adminPhone || '', designation: adminDesignation || '', image: normalizeImageUrl(adminImage) },
     passwordSet: passwordSet !== false,
   }
 }
