@@ -4,6 +4,7 @@ import { withTransaction } from '../../config/db.js'
 import { BCRYPT_COST, ROLE_IDS, ROLES } from '../../config/constants.js'
 import { fail, failFromError, success } from '../../utils/response.util.js'
 import { assertIdentityAvailable } from '../../utils/identity.util.js'
+import { normalizeImageUrl, resolveUploadUrl } from '../../utils/uploadUrl.util.js'
 import { buildPaginationMeta, parsePagination } from '../../utils/pagination.util.js'
 import {
   buildSessionExpiryDates, generateOpaqueToken, hashesEqual, hashToken, newSessionId, secondsUntil,
@@ -29,7 +30,7 @@ const companyNameExistsError = () => Object.assign(httpError(409, COMPANY_NAME_E
 const norm = (s) => String(s || '').trim().toLowerCase()
 const normSpaces = (s) => String(s || '').trim().replace(/\s+/g, ' ').toLowerCase()
 const inFlight = (p) => p.catch((e) => console.error('[super-admin] background task failed:', e?.message))
-const publicAdmin = (a) => ({ id: a.id, name: a.name, email: a.email, phone: a.phone || '', designation: a.designation || '', role: 'super_admin' })
+const publicAdmin = (a) => ({ id: a.id, name: a.name, email: a.email, phone: a.phone || '', designation: a.designation || '', image: normalizeImageUrl(a.image), role: 'super_admin' })
 
 function inviteLink(token) {
   const base = (process.env.CLIENT_ORIGIN || 'http://localhost:5173').split(',')[0].trim().replace(/\/$/, '')
@@ -91,7 +92,10 @@ export async function me(req, res) {
 // ---- Settings -------------------------------------------------------------------------------
 
 export async function updateMe(req, res) {
-  return success(res, publicAdmin(await m.updateAdminProfile(req.superAdmin.id, req.validated.body)))
+  const image = req.file ? resolveUploadUrl(req.file) : null
+  if (req.file && !image) return fail(res, 'Could not save the profile image.', 422)
+  const admin = await m.updateAdminProfile(req.superAdmin.id, { ...req.validated.body, image })
+  return admin ? success(res, publicAdmin(admin)) : fail(res, 'User not found', 404)
 }
 
 export async function requestEmailOtp(req, res) {

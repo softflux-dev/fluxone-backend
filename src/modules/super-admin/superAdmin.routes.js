@@ -1,6 +1,7 @@
 import { Router } from 'express'
 import { asyncHandler } from '../../middlewares/error.middleware.js'
 import { validate } from '../../middlewares/validate.middleware.js'
+import { upload } from '../../middlewares/upload.middleware.js'
 import { authLimiter } from '../../middlewares/rateLimit.middleware.js'
 import { superAdminAuth } from './superAdmin.middleware.js'
 import { resolveWebRecordRequest } from '../../middlewares/webRecordIds.middleware.js'
@@ -23,7 +24,7 @@ router.use(superAdminAuth, resolveWebRecordRequest)
 router.post('/auth/logout', h(c.logout))
 router.get('/auth/me', h(c.me))
 
-router.patch('/me', validate(v.updateProfileSchema), h(c.updateMe))
+router.patch('/me', upload.single('image'), validate(v.updateProfileSchema), h(c.updateMe))
 router.post('/me/email/otp', validate(v.emailOtpSchema), h(c.requestEmailOtp))
 router.post('/me/email/verify', validate(v.emailVerifySchema), h(c.verifyEmailOtp))
 router.post('/me/password', validate(v.changePasswordSchema), h(c.changePassword))

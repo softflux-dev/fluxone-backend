@@ -3,7 +3,7 @@ import { query } from '../../config/db.js'
 
 // ---- Super Admin accounts & sessions -------------------------------------------------
 
-const ADMIN_COLS = `id, full_name AS "name", email, phone, designation, is_active AS "isActive", password_hash AS "passwordHash"`
+const ADMIN_COLS = `id, full_name AS "name", email, phone, designation, image_url AS "image", is_active AS "isActive", password_hash AS "passwordHash"`
 
 export const findAdminByEmail = async (email) =>
   (await query(`SELECT ${ADMIN_COLS} FROM super_admins WHERE lower(email) = lower($1) LIMIT 1`, [email])).rows[0] || null
@@ -39,8 +39,8 @@ export const revokeAdminSession = (tokenHash) =>
 export const revokeAllAdminSessions = (adminId, run = query) =>
   run(`UPDATE super_admin_sessions SET revoked_at = now() WHERE super_admin_id = $1 AND revoked_at IS NULL`, [adminId])
 
-export const updateAdminProfile = async (id, { name, phone, designation }) =>
-  (await query(`UPDATE super_admins SET full_name=$2, phone=NULLIF($3,''), designation=NULLIF($4,'') WHERE id=$1 RETURNING ${ADMIN_COLS}`, [id, name, phone, designation])).rows[0]
+export const updateAdminProfile = async (id, { name, phone, designation, image }) =>
+  (await query(`UPDATE super_admins SET full_name=$2, phone=NULLIF($3,''), designation=NULLIF($4,''), image_url=COALESCE($5,image_url) WHERE id=$1 RETURNING ${ADMIN_COLS}`, [id, name, phone, designation, image ?? null])).rows[0]
 
 export const updateAdminPassword = (id, hash, run = query) => run(`UPDATE super_admins SET password_hash=$2 WHERE id=$1`, [id, hash])
 
