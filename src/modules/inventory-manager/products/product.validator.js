@@ -306,6 +306,15 @@ export const scanItemSchema = z.object({
   params: empty,
 })
 
+export const productHistorySchema = z.object({
+  body: empty,
+  params: idParams,
+  query: z.object({
+    cursor: z.string().regex(/^[1-9]\d{0,17}$/).optional(),
+    order: z.enum(['oldest', 'newest']).default('newest'),
+  }),
+})
+
 export const productIdParamsSchema = z.object({
   body: empty,
   query: empty,

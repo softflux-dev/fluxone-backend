@@ -1,3 +1,4 @@
+import { DASHBOARD_PRODUCTS_SQL, STOCK_COUNTS_SQL } from '../../dashboardStock.sql.js'
 import { reportingSales, reportStatuses, reportableLine, reportLineSign } from '../../../utils/salesReporting.sql.js'
 import { pool, requireTenantId, tenantQuery } from '../../../config/db.js'
 import { LATEST_EVALUATION_SCORE_SQL } from '../performance/performance.model.js'
@@ -396,63 +397,10 @@ export async function getInventoryStatusChart(tenantId, filters = {}) {
   const offset = (page - 1) * limit
   const branchId = filters.branchId || null
 
-  if (branchId) {
-    const { rows: countRows } = await tenantQuery(
-      tenantId,
-      `
-        SELECT count(*)::int AS total
-        FROM products p
-        LEFT JOIN branch_inventory bi
-          ON bi.tenant_id = p.tenant_id
-          AND bi.product_id = p.id
-          AND bi.branch_id = $2
-        WHERE p.tenant_id = $1
-      `,
-      [branchId],
-    )
-
-    const { rows } = await tenantQuery(
-      tenantId,
-      `
-        SELECT
-          p.id AS "productId",
-          p.name AS "productName",
-          p.item_code AS "itemCode",
-          COALESCE(bi.quantity, 0)::numeric AS "remainingStock",
-          p.reorder_point AS "reorderPoint",
-          CASE
-            WHEN COALESCE(bi.quantity, 0) <= 0 THEN 'red'
-            WHEN COALESCE(bi.quantity, 0) <= p.reorder_point THEN 'yellow'
-            ELSE 'green'
-          END AS status
-        FROM products p
-        LEFT JOIN branch_inventory bi
-          ON bi.tenant_id = p.tenant_id
-          AND bi.product_id = p.id
-          AND bi.branch_id = $2
-        WHERE p.tenant_id = $1
-        ORDER BY "remainingStock" ASC, p.name ASC
-        LIMIT $3 OFFSET $4
-      `,
-      [branchId, limit, offset],
-    )
-
-    return {
-      items: rows,
-      chart: rows.map((row) => ({
-        label: row.productName,
-        value: Number(row.remainingStock),
-        status: row.status,
-      })),
-      total: countRows[0]?.total || 0,
-      page,
-      limit,
-    }
-  }
-
   const { rows: countRows } = await tenantQuery(
     tenantId,
-    `SELECT count(*)::int AS total FROM products WHERE tenant_id = $1`,
+    `SELECT count(*)::int AS total ${DASHBOARD_PRODUCTS_SQL}`,
+    [branchId],
   )
 
   const { rows } = await tenantQuery(
@@ -469,12 +417,11 @@ export async function getInventoryStatusChart(tenantId, filters = {}) {
           WHEN p.quantity <= p.reorder_point THEN 'yellow'
           ELSE 'green'
         END AS status
-      FROM products p
-      WHERE p.tenant_id = $1
-      ORDER BY p.quantity ASC, p.name ASC
-      LIMIT $2 OFFSET $3
+      ${DASHBOARD_PRODUCTS_SQL}
+      ORDER BY p.quantity ASC, p.name ASC, p.id ASC
+      LIMIT $3 OFFSET $4
     `,
-    [limit, offset],
+    [branchId, limit, offset],
   )
 
   return {
@@ -532,37 +479,6 @@ async function getDashboardStaff(tenantId, branchId) {
     points: Number(row.rating) || 0,
     pointsRaw: Number(row.pointsRaw) || 0,
   }))
-}
-
-async function getDashboardInventory(tenantId, branchId) {
-  const { rows } = await tenantQuery(
-    tenantId,
-    `
-      SELECT
-        p.name,
-        COALESCE(bi.quantity, 0)::float8 AS stock,
-        GREATEST(
-          COALESCE(bi.quantity, 0),
-          COALESCE(p.reorder_point, 10) * 4,
-          1
-        )::float8 AS capacity,
-        CASE
-          WHEN COALESCE(bi.quantity, 0) <= 0 THEN 'critical'
-          WHEN COALESCE(bi.quantity, 0) <= p.reorder_point THEN 'low'
-          ELSE 'in_stock'
-        END AS status
-      FROM products p
-      LEFT JOIN branch_inventory bi
-        ON bi.tenant_id = p.tenant_id
-        AND bi.product_id = p.id
-        AND ($2::uuid IS NULL OR bi.branch_id = $2)
-      WHERE p.tenant_id = $1
-      ORDER BY stock ASC, p.name ASC
-      LIMIT 10
-    `,
-    [branchId],
-  )
-  return rows
 }
 
 async function getDashboardProducts(tenantId, { from, to, branchId }) {
@@ -625,8 +541,7 @@ export async function getFullBranchDashboard(tenantId, filters = {}) {
 
     const profitSql = `
       SELECT COALESCE(
-        sum(${reportLineSign} * (si.line_total - (si.quantity * COALESCE(si.unit_cost, p.purchase_price, 0)))),
-        0
+sum(${reportLineSign} * (si.line_total - COALESCE(si.tax_amount, 0) - (si.quantity * COALESCE(si.unit_cost, p.purchase_price, 0))))        0
       )::numeric AS profit
       FROM sale_items si
       JOIN sales s ON s.id = si.sale_id AND s.tenant_id = si.tenant_id
@@ -774,23 +689,18 @@ export async function getFullBranchDashboard(tenantId, filters = {}) {
     const inventorySql = `
       SELECT
         p.name,
-        COALESCE(bi.quantity, 0)::float8 AS stock,
+        p.quantity::float8 AS stock,
         GREATEST(
-          COALESCE(bi.quantity, 0),
+          p.quantity,
           COALESCE(p.reorder_point, 10) * 4,
           1
         )::float8 AS capacity,
         CASE
-          WHEN COALESCE(bi.quantity, 0) <= 0 THEN 'critical'
-          WHEN COALESCE(bi.quantity, 0) <= p.reorder_point THEN 'low'
+          WHEN p.quantity <= 0 THEN 'critical'
+          WHEN p.quantity <= p.reorder_point THEN 'low'
           ELSE 'in_stock'
         END AS status
-      FROM products p
-      LEFT JOIN branch_inventory bi
-        ON bi.tenant_id = p.tenant_id
-        AND bi.product_id = p.id
-        AND ($2::uuid IS NULL OR bi.branch_id = $2)
-      WHERE p.tenant_id = $1
+      ${DASHBOARD_PRODUCTS_SQL}
       ORDER BY stock ASC, p.name ASC
       LIMIT 10
     `
@@ -941,20 +851,9 @@ export async function getFullBranchDashboard(tenantId, filters = {}) {
 }
 
 // Branch Manager's approval and stock tiles (proposal section 3).
-// Stock counts use branch_inventory for this branch; requests and POs are scoped to it.
 const BRANCH_STOCK_HEALTH_SQL = `
       SELECT
-        (
-          SELECT count(*)::int FROM branch_inventory bi
-          WHERE bi.tenant_id = $1 AND COALESCE(bi.quantity, 0) <= 0
-            AND ($2::uuid IS NULL OR bi.branch_id = $2)
-        ) AS "outOfStock",
-        (
-          SELECT count(*)::int FROM branch_inventory bi
-          JOIN products p ON p.id = bi.product_id AND p.tenant_id = bi.tenant_id
-          WHERE bi.tenant_id = $1 AND bi.quantity > 0 AND bi.quantity <= p.reorder_point
-            AND ($2::uuid IS NULL OR bi.branch_id = $2)
-        ) AS "lowStock",
+        stock.*,
         (
           SELECT count(*)::int FROM purchase_orders
           WHERE tenant_id = $1 AND status = 'pending'
@@ -970,6 +869,7 @@ const BRANCH_STOCK_HEALTH_SQL = `
           WHERE tenant_id = $1 AND status = 'open'
             AND ($2::uuid IS NULL OR branch_id = $2)
         ) AS "oldestOpenRequestAgeSeconds"
+      FROM (${STOCK_COUNTS_SQL}) stock
 `
 
 export async function getBranchStockHealth(tenantId, branchId) {

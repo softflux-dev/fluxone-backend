@@ -197,7 +197,7 @@ export async function listProducts(tenantId, filters = {}) {
               AND pvo.variant_value_id = $11
           )
         )
-      ORDER BY p.created_at DESC
+      ORDER BY p.created_at DESC, p.id DESC
       LIMIT $12 OFFSET $13
     `,
     [...filterParams, limit, offset],
