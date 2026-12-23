@@ -24,7 +24,6 @@ function mapProductRow(row) {
   )
   const marginAmount = actualMarginAmount(baseCost, sellingPrice)
   const marginPercent = actualMarginPercent(baseCost, sellingPrice)
-  const profitAmount = Math.round((finalPrice - baseCost) * 100) / 100
   const unitsSold = Number(row.unitsSold) || 0
   const totalRevenue = Number(row.totalRevenue) || 0
 
@@ -56,8 +55,8 @@ function mapProductRow(row) {
     discountedPrice: discounted,
     taxAmount,
     roundingAdjustment: rounding,
-    profitAmount,
-    profitPercent: baseCost > 0 ? Math.round((profitAmount / baseCost) * 10000) / 100 : 0,
+    profitAmount: marginAmount,
+    profitPercent: marginPercent,
     unitsSold,
     totalRevenue,
     totalTax: Number(row.totalTax) || 0,
