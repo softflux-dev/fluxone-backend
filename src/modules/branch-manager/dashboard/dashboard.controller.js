@@ -55,6 +55,6 @@ export async function downloadReport(req, res) {
 }
 
 export async function fullDashboard(req, res) {
-  const data = await getFullBranchDashboard(req.tenantId, withBranchScope(req))
+  const data = await getFullBranchDashboard(req.tenantId, withBranchScope(req), req.user.id)
   return success(res, data)
 }

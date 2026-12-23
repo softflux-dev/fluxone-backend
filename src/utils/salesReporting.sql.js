@@ -15,7 +15,18 @@ export const reportingSales = `(
         THEN sale.final_amount - sale.return_amount
       ELSE sale.final_amount
     END AS report_net,
-    CASE WHEN sale.status = 'refunded' OR
+    CASE
+      -- Legacy full returns can have both header amounts cleared by POS sync.
+      -- Reconstruct the receipt value only when no refund was recorded.
+      WHEN sale.invoice_id IS NULL AND sale.status = 'refunded'
+        AND COALESCE(sale.return_amount, 0) = 0
+      THEN COALESCE(NULLIF(sale.final_amount, 0), (
+        SELECT sum(item.line_total)
+        FROM sale_items item
+        WHERE item.tenant_id = sale.tenant_id AND item.sale_id = sale.id
+          AND item.is_exchange IS NOT TRUE
+      ), 0)
+      WHEN sale.status = 'refunded' OR
       (sale.invoice_id IS NULL AND sale.status = 'partial_refund')
       THEN sale.return_amount ELSE 0 END AS report_refund,
     COALESCE(amounts.credit, 0) AS report_exchange_credit,

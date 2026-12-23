@@ -1640,21 +1640,21 @@ async function fetchBranchInventory(tenantId, branchId, since = null) {
   const { rows } = await tenantQuery(
     tenantId,
     `
-      SELECT product_id AS "productId", quantity
-      FROM branch_inventory
-      WHERE tenant_id = $1
-        AND branch_id = $2
+      SELECT p.id AS "productId", p.quantity
+      FROM products p
+      WHERE p.tenant_id = $1 AND p.branch_id = $2
+        AND p.status = 'active'
         AND (
           $3::timestamptz IS NULL
-          OR updated_at > $3::timestamptz
-          -- new/edited products must ship their stock even when the inventory row is older
-          OR product_id IN (
-            SELECT p.id FROM products p
-            WHERE p.tenant_id = $1 AND p.branch_id = $2
-              AND (p.created_at > $3::timestamptz OR p.updated_at > $3::timestamptz)
+          OR p.created_at > $3::timestamptz
+          OR p.updated_at > $3::timestamptz
+          OR EXISTS (
+            SELECT 1 FROM branch_inventory bi
+            WHERE bi.tenant_id = p.tenant_id AND bi.branch_id = p.branch_id
+              AND bi.product_id = p.id AND bi.updated_at > $3::timestamptz
           )
         )
-      ORDER BY product_id
+      ORDER BY p.id
     `,
     [branchId, since],
   )

@@ -1,3 +1,4 @@
+import { STOCK_PRODUCT_WHERE } from '../../dashboardStock.sql.js'
 import { tenantQuery } from '../../../config/db.js'
 
 export async function listEmployeesForLookup(
@@ -80,10 +81,10 @@ export async function listBranchInventory(tenantId, { branchId, productId, page 
     tenantId,
     `
       SELECT count(*)::int AS total
-      FROM branch_inventory bi
-      WHERE bi.tenant_id = $1
-        AND ($2::uuid IS NULL OR bi.branch_id = $2)
-        AND ($3::uuid IS NULL OR bi.product_id = $3)
+      FROM products p
+      JOIN branches b ON b.id = p.branch_id AND b.tenant_id = p.tenant_id
+      ${STOCK_PRODUCT_WHERE}
+        AND ($3::uuid IS NULL OR p.id = $3)
     `,
     [branchId || null, productId || null],
   )
@@ -92,20 +93,18 @@ export async function listBranchInventory(tenantId, { branchId, productId, page 
     tenantId,
     `
       SELECT
-        bi.branch_id AS "branchId",
+        p.branch_id AS "branchId",
         b.name AS "branchName",
-        bi.product_id AS "productId",
+        p.id AS "productId",
         p.name AS "productName",
         p.item_code AS "itemCode",
         p.scale,
-        bi.quantity,
-        bi.updated_at AS "updatedAt"
-      FROM branch_inventory bi
-      JOIN branches b ON b.id = bi.branch_id AND b.tenant_id = bi.tenant_id
-      JOIN products p ON p.id = bi.product_id AND p.tenant_id = bi.tenant_id
-      WHERE bi.tenant_id = $1
-        AND ($2::uuid IS NULL OR bi.branch_id = $2)
-        AND ($3::uuid IS NULL OR bi.product_id = $3)
+        p.quantity,
+        p.updated_at AS "updatedAt"
+      FROM products p
+      JOIN branches b ON b.id = p.branch_id AND b.tenant_id = p.tenant_id
+      ${STOCK_PRODUCT_WHERE}
+        AND ($3::uuid IS NULL OR p.id = $3)
       ORDER BY b.name, p.name
       LIMIT $4 OFFSET $5
     `,

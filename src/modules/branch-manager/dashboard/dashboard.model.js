@@ -1,4 +1,4 @@
-import { DASHBOARD_PRODUCTS_SQL, STOCK_COUNTS_SQL } from '../../dashboardStock.sql.js'
+import { BRANCH_INVENTORY_SQL, DASHBOARD_PRODUCTS_SQL, STOCK_COUNTS_SQL, inventoryCounts } from '../../dashboardStock.sql.js'
 import { reportingSales, reportStatuses, reportableLine, reportLineSign } from '../../../utils/salesReporting.sql.js'
 import { pool, requireTenantId, tenantQuery } from '../../../config/db.js'
 import { LATEST_EVALUATION_SCORE_SQL } from '../performance/performance.model.js'
@@ -507,7 +507,42 @@ async function getDashboardProducts(tenantId, { from, to, branchId }) {
   return rows
 }
 
-export async function getFullBranchDashboard(tenantId, filters = {}) {
+// These queues reflect current branch activity, independent of the sales period.
+const BRANCH_REQUESTS_SQL = `
+  SELECT
+    (SELECT json_build_object(
+       'id', l.id, 'employee', employee_display_identity(l.tenant_id, NULL, l.staff_id),
+       'startDate', l.start_date, 'endDate', l.end_date)
+     FROM leaves l
+     WHERE l.tenant_id = $1 AND l.branch_id = $2 AND l.leave_for = 'staff' AND l.status = 'pending'
+     ORDER BY l.created_at, l.id LIMIT 1) AS "leave",
+    (SELECT json_build_object(
+       'id', po.id, 'display_id', po.display_id, 'orderNumber', po.order_number,
+       'creator', employee_display_identity(po.tenant_id, po.created_by),
+       'item', (
+         SELECT json_build_object('name', p.name, 'quantity', item.quantity, 'lineCount', count(*) OVER ())
+         FROM purchase_order_items item
+         JOIN products p ON p.id = item.product_id AND p.tenant_id = item.tenant_id
+         WHERE item.tenant_id = po.tenant_id AND item.purchase_order_id = po.id
+         ORDER BY p.name, item.id LIMIT 1))
+     FROM purchase_orders po
+     WHERE po.tenant_id = $1 AND po.branch_id = $2 AND po.status = 'pending'
+     ORDER BY po.created_at, po.id LIMIT 1) AS "demand",
+    (SELECT json_build_object('product', meta->>'productName', 'creator', meta->>'creatorName')
+     FROM notifications
+     WHERE tenant_id = $1 AND recipient_user_id = $3 AND type = 'custom_variant_catalog'
+       AND is_read = false AND meta->>'branchId' = ($2::uuid)::text
+     ORDER BY created_at DESC, id LIMIT 1) AS "variant",
+    (SELECT count(*)::int FROM leaves
+     WHERE tenant_id = $1 AND branch_id = $2 AND leave_for = 'staff'
+       AND status = 'pending') AS "staffLeaves",
+    (SELECT count(*)::int FROM notifications
+     WHERE tenant_id = $1 AND recipient_user_id = $3
+       AND type = 'custom_variant_catalog' AND is_read = false
+       AND meta->>'branchId' = ($2::uuid)::text) AS "unreadVariantAlerts"
+`
+
+export async function getFullBranchDashboard(tenantId, filters = {}, userId = null) {
   const scope = scopeParams(filters, { defaultToday: true })
   const prev = previousRange(scope.from, scope.to)
 
@@ -522,10 +557,24 @@ export async function getFullBranchDashboard(tenantId, filters = {}) {
       : { rows: [] }
     const branchName = branchResult.rows[0]?.name || 'Branch'
 
+    // A legacy full refund updates the original sale in place. A separate
+    // return or exchange document must not add a checkout.
+    const transactionCountSql = `count(*) FILTER (WHERE
+      s.report_sale_count = 1 OR (
+        s.status = 'refunded' AND s.invoice_id IS NULL AND s.original_invoice_id IS NULL
+      )
+    )::int`
+
     const totalsSql = `
       SELECT
-        COALESCE(sum(report_sale_count), 0)::int AS "saleCount",
-        COALESCE(sum(report_gross), 0)::numeric AS "totalSales",
+        ${transactionCountSql} AS "saleCount",
+        -- Legacy full returns overwrite the original sale. Separate return
+        -- documents already have an original sale counted on its own date.
+        COALESCE(sum(CASE
+          WHEN status = 'refunded' AND invoice_id IS NULL
+            THEN COALESCE(NULLIF(final_amount, 0), report_refund)
+          ELSE report_gross
+        END), 0)::numeric AS "totalSales",
         COALESCE(sum(report_net), 0)::numeric AS "netSales",
         COALESCE(sum(report_refund), 0)::numeric AS "totalReturns",
         COALESCE(sum(report_exchange_credit), 0)::numeric AS "exchangeCredit",
@@ -541,7 +590,11 @@ export async function getFullBranchDashboard(tenantId, filters = {}) {
 
     const profitSql = `
       SELECT COALESCE(
-sum(${reportLineSign} * (si.line_total - COALESCE(si.tax_amount, 0) - (si.quantity * COALESCE(si.unit_cost, p.purchase_price, 0))))        0
+        sum(${reportLineSign} * (
+          si.line_total - COALESCE(si.tax_amount, 0)
+          - (si.quantity * COALESCE(si.unit_cost, p.purchase_price, 0))
+        )),
+        0
       )::numeric AS profit
       FROM sale_items si
       JOIN sales s ON s.id = si.sale_id AND s.tenant_id = si.tenant_id
@@ -569,7 +622,7 @@ sum(${reportLineSign} * (si.line_total - COALESCE(si.tax_amount, 0) - (si.quanti
     const hourSql = `
       SELECT
         extract(hour FROM sold_at)::int AS hour,
-        COALESCE(sum(report_sale_count), 0)::int AS "saleCount",
+        ${transactionCountSql} AS "saleCount",
         COALESCE(sum(report_net), 0)::numeric AS revenue
       FROM ${reportingSales} s
       WHERE tenant_id = $1
@@ -642,7 +695,7 @@ sum(${reportLineSign} * (si.line_total - COALESCE(si.tax_amount, 0) - (si.quanti
           NULLIF(TRIM(hw.code), ''),
           'Unassigned till'
         ) AS "counterName",
-        COALESCE(sum(s.report_sale_count), 0)::int AS "saleCount",
+        ${transactionCountSql} AS "saleCount",
         COALESCE(sum(s.report_net), 0)::numeric AS revenue
       FROM ${reportingSales} s
       LEFT JOIN pos_counters c ON c.id = s.counter_id AND c.tenant_id = s.tenant_id
@@ -721,7 +774,14 @@ sum(${reportLineSign} * (si.line_total - COALESCE(si.tax_amount, 0) - (si.quanti
     const countersRes = await q(countersSql, scopeParamsArr)
     const staffRes = await q(staffSql, [tid, scope.branchId])
     const inventoryRes = await q(inventorySql, [tid, scope.branchId])
+    const snapshot = scope.branchId
+      ? (await q(BRANCH_INVENTORY_SQL, [tid, [scope.branchId]])).rows[0]
+      : null
 
+
+    const requests = scope.branchId && userId
+      ? (await q(BRANCH_REQUESTS_SQL, [tid, scope.branchId, userId])).rows[0]
+      : null
     const totals = totalsRes.rows[0] || {}
     const prevTotals = prevTotalsRes.rows[0] || {}
     const totalSales = Number(totals.totalSales) || 0
@@ -811,6 +871,15 @@ sum(${reportLineSign} * (si.line_total - COALESCE(si.tax_amount, 0) - (si.quanti
       branchName,
       date: scope.from || todayIso(),
       range: { from: scope.from, to: scope.to, branchId: scope.branchId },
+      pendingRequests: requests,
+      previousPeriod: prev.from && prev.to ? {
+        ...prev,
+        grossSales: Number(prevTotals.totalSales) || 0,
+        totalSales: Number(prevTotals.netSales) || 0,
+        profit: prevProfit,
+        saleCount: Number(prevTotals.saleCount) || 0,
+        totalReturns: Number(prevTotals.totalReturns) || 0,
+      } : null,
       kpis: {
         totalSales: netSales,
         grossSales: totalSales,
@@ -845,6 +914,7 @@ sum(${reportLineSign} * (si.line_total - COALESCE(si.tax_amount, 0) - (si.quanti
       })),
       staff,
       inventory: inventoryRes.rows || [],
+      stockSnapshot: snapshot ? inventoryCounts(snapshot) : null,
       stockHealth: (await q(BRANCH_STOCK_HEALTH_SQL, [tid, scope.branchId])).rows[0],
     }
   })

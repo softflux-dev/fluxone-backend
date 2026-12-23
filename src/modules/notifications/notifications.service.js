@@ -497,13 +497,13 @@ export async function notifyBranchManagersOfCustomVariants(
     .join('; ')
 
   const title = 'New Custom Variant Added to Catalog'
-  const body = `${creator} added custom variant data on “${product}”. ${summary}. Review in Resources.`
+  const body = `${creator} added custom variant data on “${product}”. ${summary}.`
 
   return createNotificationsForUsers(tenantId, bmIds, {
     type: 'custom_variant_catalog',
     title,
     body,
-    linkPath: '/branch/resources',
+    linkPath: '/branch/logs',
     entityType: 'product',
     entityId: productId || null,
     meta: {

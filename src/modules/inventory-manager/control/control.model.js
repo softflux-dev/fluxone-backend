@@ -1,4 +1,5 @@
 import { tenantClientQuery, tenantQuery, withTransaction } from '../../../config/db.js'
+import { STOCK_PRODUCT_WHERE } from '../../dashboardStock.sql.js'
 import { CONTROL_SOURCES, MOVEMENT_TYPES, PRODUCT_TYPES } from '../../../config/constants.js'
 import { notifyInventoryManagersOfDailyItemOutOfStock } from '../../notifications/notifications.service.js'
 import { supersedePendingPriceChanges } from '../pricing-approvals/pricing.model.js'
@@ -624,7 +625,6 @@ export async function getControlSummary(tenantId, filters = {}) {
   const PRODUCT_FILTER_WHERE = `
     WHERE p.tenant_id = $1
       AND p.status = 'active'
-      AND NOT (p.type = 'variant' AND p.parent_id IS NULL)
       AND (
         $2::text IS NULL
         OR p.name ILIKE '%' || $2 || '%'
@@ -681,7 +681,7 @@ export async function getControlSummary(tenantId, filters = {}) {
   const outOfStockCount = Number(stock.outOfStockCount) || 0
   const attentionCount = lowStockCount + outOfStockCount
 
-  // Active alerts: only after at least one stock-in (TL: no alert on zero opening stock).
+  // Keep the opening-stock rule for ordinary products.
   const { rows: alertCountRows } = await tenantQuery(
     tenantId,
     `
@@ -689,7 +689,7 @@ export async function getControlSummary(tenantId, filters = {}) {
       FROM products p
       ${PRODUCT_FILTER_WHERE}
         AND (
-  p.parent_id IS NOT NULL
+  p.type = 'variant' OR p.parent_id IS NOT NULL
   OR EXISTS (
     SELECT 1
     FROM inventory_ledger l
@@ -797,6 +797,7 @@ export async function getControlSummary(tenantId, filters = {}) {
       SELECT count(*)::int AS pending
       FROM products p
       ${PRODUCT_FILTER_WHERE}
+        AND NOT (p.type = 'variant' AND p.parent_id IS NULL)
         AND p.daily_price_change = TRUE
         AND (
           p.daily_price_updated_on IS NULL
@@ -1709,7 +1710,7 @@ export async function listThresholds(tenantId, { branchId = null, q = null } = {
       FROM products p
       LEFT JOIN categories cat ON cat.id = p.category_id AND cat.tenant_id = p.tenant_id
       LEFT JOIN categories sub ON sub.id = p.subcategory_id AND sub.tenant_id = p.tenant_id
-      ${SELLABLE_PRODUCT_WHERE}
+      ${STOCK_PRODUCT_WHERE}
         AND (
           $3::text IS NULL
           OR p.name ILIKE '%' || $3 || '%'
@@ -1786,9 +1787,9 @@ export async function listControlAlerts(tenantId, { branchId = null } = {}) {
       FROM products p
       LEFT JOIN categories cat ON cat.id = p.category_id AND cat.tenant_id = p.tenant_id
       LEFT JOIN categories sub ON sub.id = p.subcategory_id AND sub.tenant_id = p.tenant_id
-      ${SELLABLE_PRODUCT_WHERE}
+      ${STOCK_PRODUCT_WHERE}
         AND (
-          p.parent_id IS NOT NULL
+          p.type = 'variant' OR p.parent_id IS NOT NULL
           OR EXISTS (
             SELECT 1 FROM inventory_ledger l
             WHERE l.tenant_id = p.tenant_id
