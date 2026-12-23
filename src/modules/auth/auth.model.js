@@ -13,6 +13,7 @@ const AUTH_USER_SELECT = `
     u.email,
     u.password_hash AS "passwordHash",
     u.is_active AS "isActive",
+    u.plan_blocked_by AS "planBlockedBy",
     r.slug AS role,
     t.slug AS "tenantSlug",
     t.name AS "tenantName",

@@ -3,6 +3,7 @@ import { asyncHandler } from '../../../middlewares/error.middleware.js'
 import { success, fail } from '../../../utils/response.util.js'
 import * as m from '../superAdmin.model.js'
 import * as s from './billing.service.js'
+import { invoicePdf, invoiceFileName } from './billing.pdf.js'
 
 // Mounted under superAdminAuth (see superAdmin.routes.js), so every route here is super-admin only.
 const router = Router()
@@ -45,7 +46,8 @@ router.delete('/tiers/:id', wrapped(async (req) => s.deleteTier(req.params.id, a
 
 // Companies
 router.get('/companies/:companyId/plan', wrapped(async (req) => s.companyPlan(await tenantIdOf(req))))
-router.post('/companies/:companyId/plan', wrapped(async (req) => s.assignPlan(await tenantIdOf(req), req.body.tierId, await actorOf(req))))
+router.post('/companies/:companyId/plan/cancel-scheduled', wrapped(async (req) => s.cancelScheduled(await tenantIdOf(req), await actorOf(req))))
+router.post('/companies/:companyId/plan', wrapped(async (req) => s.assignPlan(await tenantIdOf(req), req.body.tierId, await actorOf(req), { startsAt: req.body.startsAt || null, immediate: req.body.immediate === true })))
 router.post('/companies/:companyId/custom-tier', wrapped(async (req) =>
   s.createCustomTier(await tenantIdOf(req), req.body, await actorOf(req))))
 router.post('/companies/:companyId/enterprise', wrapped(async (req) =>
@@ -56,6 +58,13 @@ router.get('/invoices', wrapped((req) => s.listInvoices(req.query)))
 router.get('/assignments', wrapped(() => s.listAssignments()))
 router.post('/invoices', wrapped(async (req) => s.createManualInvoice(req.body, await actorOf(req))))
 router.get('/invoices/:id', wrapped((req) => s.getInvoice(req.params.id)))
+router.get('/invoices/:id/pdf', asyncHandler(async (req, res) => {
+  const inv = await s.getInvoice(req.params.id)
+  const settings = await s.getSettings()
+  const buf = await invoicePdf({ ...inv, support: { supportEmail: settings.supportEmail, supportPhone: settings.supportPhone } })
+  res.set({ 'Content-Type': 'application/pdf', 'Content-Disposition': `attachment; filename="${invoiceFileName(inv.displayId)}"` })
+  return res.send(buf)
+}))
 router.post('/invoices/:id/reminder', wrapped(async (req) => s.sendReminder(req.params.id, await actorOf(req))))
 router.post('/invoices/:id/paid', wrapped(async (req) => s.markPaid(req.params.id, req.body, await actorOf(req))))
 router.post('/invoices/:id/unpaid', wrapped(async (req) => s.markUnpaid(req.params.id, req.body, await actorOf(req))))

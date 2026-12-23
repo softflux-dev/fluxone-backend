@@ -13,7 +13,8 @@ export async function companyOverview(tenantId) {
     `SELECT currency, support_email AS "supportEmail", support_phone AS "supportPhone" FROM billing_settings WHERE id = 1`,
   )
   const { rows: [current] } = await query(
-    `SELECT s.starts_at AS "startedAt", s.tier_kind AS "kind", t.name, t.price::float8 AS price, t.billing_cycle AS "billingCycle", t.limits
+    `SELECT s.starts_at AS "startedAt", s.tier_kind AS "kind", t.name, t.price::float8 AS price, t.billing_cycle AS "billingCycle", t.limits,
+            (s.activation_invoice_id IS NOT NULL) AS "pendingPayment"
      FROM billing_subscriptions s JOIN billing_tiers t ON t.id = s.tier_id
      WHERE s.tenant_id = $1 AND s.status = 'active'`,
     [tenantId],
@@ -59,6 +60,8 @@ export async function companyOverview(tenantId) {
       billingCycle: current.billingCycle,
       startedAt: current.startedAt,
       nextBillingDate: next?.issueDate || null,
+      // Not in force until its invoice is paid; the previous plan's limits apply until then.
+      pendingPayment: Boolean(current.pendingPayment),
     } : null,
     scheduled: scheduled || null,
     nextInvoice: next || null,
@@ -100,12 +103,12 @@ export async function companyInvoices(tenantId, { status, page = 1 } = {}) {
 export async function companyInvoice(tenantId, id) {
   await settleBilling()
   const { rows } = await query(
-    `SELECT i.id, i.display_id AS "displayId", i.plan_name AS "planName", i.invoice_type AS "type",
+    `SELECT i.id, i.display_id AS "displayId", tn.name AS "companyName", i.plan_name AS "planName", i.invoice_type AS "type",
             i.period_start::text AS "periodStart", i.period_end::text AS "periodEnd",
             i.issue_date::text AS "issueDate", i.due_date::text AS "dueDate", i.price::float8 AS amount,
             COALESCE(i.currency, 'PKR') AS currency, i.status, i.paid_at AS "paidAt",
             i.payment_method AS "paymentMethod", i.payment_reference AS "paymentReference", i.reason, i.items
-     FROM billing_invoices i WHERE i.id = $1 AND i.tenant_id = $2 AND i.display_id IS NOT NULL`,
+     FROM billing_invoices i JOIN tenants tn ON tn.id = i.tenant_id WHERE i.id = $1 AND i.tenant_id = $2 AND i.display_id IS NOT NULL`,
     [id, tenantId],
   )
   if (!rows[0]) return null

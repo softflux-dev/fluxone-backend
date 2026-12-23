@@ -1,6 +1,9 @@
 // Subscriptions and billing invoices (spec v1.0). Rules come from FluxOne-Desktop/docs/decisions/rules.md.
 import { query, withTransaction } from '../../../config/db.js'
 import { queueNotice, dispatchPending } from './billing.notify.js'
+import { applyCredit, changeAmounts } from './billing.pricing.js'
+import { resetOverLimitClock, OVER_LIMIT_HOURS } from './billing.usage.js'
+import { enforceOverLimit, goLive, goLiveForInvoice } from './billing.planblock.js'
 
 export const LIMIT_KEYS = [
   'maxBranches', 'maxBranchManagers', 'maxInventoryManagers', 'maxCashiers', 'maxTotalEmployees', 'maxProducts', 'maxBundles',
@@ -229,25 +232,36 @@ async function nextBillingDate(client, sub) {
 }
 
 // Creates the invoices a newly started subscription needs. Free tiers create none (spec 5.5).
+// Creates the first invoice of a plan. Returns its id: the plan goes live when that invoice is paid.
+// Returns null when no invoice is due now.
 async function startInvoices(client, sub, tier, startsAt, actor) {
   const type = tier.kind === 'standard' ? 'subscription' : tier.kind
   if (tier.kind === 'enterprise') {
-    await insertInvoice(client, {
+    const row = await insertInvoice(client, {
       sub, tier, type, amount: tier.price, issueDate: startsAt, dueDate: addDays(startsAt, await paymentTerm(client)),
       periodStart: null, periodEnd: null, status: 'unpaid', items: [{ description: tier.name, amount: tier.price }],
     })
-    return
+    return row.id
   }
-  if (tier.price <= 0 || !tier.billingCycle) return
+  if (tier.price <= 0 && tier.kind === 'standard') {
+    const row = await insertInvoice(client, {
+      sub, tier, type, amount: 0, issueDate: startsAt, dueDate: startsAt, paidAt: startsAt,
+      periodStart: startsAt, periodEnd: dayBefore(addCycle(startsAt, tier.billingCycle || 'monthly')), status: 'paid',
+      items: [{ description: `${tier.name} (free)`, amount: 0 }],
+    })
+    return row.id
+  }
+  if (tier.price <= 0 || !tier.billingCycle) return null
   const issue = startsAt
   const periodStart = startsAt
   const periodEnd = dayBefore(addCycle(periodStart, tier.billingCycle))
-  await insertInvoice(client, {
+  const row = await insertInvoice(client, {
     sub, tier, type, amount: tier.price, issueDate: issue, dueDate: addDays(issue, await paymentTerm(client)),
     periodStart, periodEnd, status: 'unpaid',
     items: [{ description: `${tier.name} (${periodStart} to ${periodEnd})`, amount: tier.price }],
   })
   await createUpcoming(client, sub, tier, addCycle(periodStart, tier.billingCycle))
+  return row.id
 }
 
 async function createUpcoming(client, sub, tier, periodStart) {
@@ -261,6 +275,32 @@ async function createUpcoming(client, sub, tier, periodStart) {
   })
 }
 
+// Money for a plan change inside a paid period (immediate or chosen time).
+// Upgrade: the difference is invoiced now. Downgrade: the difference is kept as credit for the next invoice.
+// The old plan's upcoming invoice is cancelled; the new plan's invoice starts at the old next billing date.
+async function adjustForChange(client, { oldSub, oldTier, newSub, newTier, at }) {
+  const nextDate = await nextBillingDate(client, oldSub)
+  await client.query(`UPDATE billing_invoices SET status = 'cancelled', reason = 'Plan changed' WHERE subscription_id = $1 AND status = 'upcoming'`, [oldSub.id])
+  const { charge, credit } = changeAmounts({ oldPrice: oldTier.price, newPrice: newTier.price })
+  const atDate = isoDate(at)
+  const periodEnd = nextDate ? dayBefore(nextDate) : atDate
+  const breakdown = `${oldTier.name} PKR ${oldTier.price} to ${newTier.name} PKR ${newTier.price}`
+  let invoiceId = null
+  if (charge > 0) {
+    invoiceId = (await insertInvoice(client, {
+      sub: newSub, tier: newTier, type: newTier.kind === 'standard' ? 'subscription' : newTier.kind,
+      amount: charge, issueDate: atDate, dueDate: addDays(atDate, await paymentTerm(client)),
+      periodStart: atDate, periodEnd, status: 'unpaid',
+      items: [{ description: `Plan change adjustment (${breakdown})`, amount: charge }],
+    })).id
+  }
+  if (credit > 0) {
+    await client.query(`UPDATE billing_subscriptions SET credit = $2 WHERE id = $1`, [newSub.id, credit])
+  }
+  if (nextDate) await createUpcoming(client, newSub, newTier, nextDate)
+  return { charge, credit, breakdown, invoiceId }
+}
+
 async function paymentTerm(client) {
   const { rows } = await client.query(`SELECT payment_term_days FROM billing_settings WHERE id = 1`)
   return rows[0]?.payment_term_days ?? TERM_DEFAULT
@@ -270,18 +310,24 @@ async function insertInvoice(client, inv) {
   const { rows } = await client.query(
     `INSERT INTO billing_invoices (
        tenant_id, tracking_id, display_id, subscription_id, plan_name, invoice_type, price, source, status,
-       period_start, period_end, issue_date, due_date, billed_at, items, billing_cycle, currency
+       period_start, period_end, issue_date, due_date, billed_at, items, billing_cycle, currency, paid_at, payment_method
      ) VALUES (
        $1, 'BIL-' || nextval('billing_invoice_seq')::text, 'BIL-' || to_char(now(), 'YYYY') || '-' || lpad(nextval('billing_invoice_seq')::text, 4, '0'),
-       $2, $3, $4, $5, 'billing', $6, $7, $8, $9, $10, $11::date, $12::jsonb, $13, 'PKR'
+       $2, $3, $4, $5, 'billing', $6, $7, $8, $9, $10, $11::date, $12::jsonb, $13, 'PKR', $14::date, $15
      ) RETURNING id, display_id AS "displayId"`,
     [
       inv.sub.tenantId, inv.sub.id, inv.tier.name, inv.type, inv.amount, inv.status,
       inv.periodStart, inv.periodEnd, inv.issueDate, inv.dueDate, inv.issueDate,
-      JSON.stringify(inv.items), inv.tier.billingCycle,
+      JSON.stringify(inv.items), inv.tier.billingCycle, inv.paidAt || null, inv.paidAt ? 'Other' : null,
     ],
   )
   const row = rows[0]
+  if (inv.status === 'paid') {
+    await queueNotice(client, {
+      tenantId: inv.sub.tenantId, invoiceId: row.id, key: `free:${row.id}`, template: 'free_plan',
+      vars: { invoiceId: row.displayId, plan: inv.tier.name },
+    })
+  }
   if (inv.status === 'unpaid') {
     await queueNotice(client, {
       tenantId: inv.sub.tenantId, invoiceId: row.id, key: `issued:${row.id}`, template: 'issued',
@@ -305,8 +351,24 @@ async function activate(client, tenantId, tier, startsAt, status, actor) {
   return { id: rows[0].id, tenantId: rows[0].tenantId, tierId: tier.id }
 }
 
-// Change a company's plan. Paid plan → scheduled for the next billing date (D7). Free or no plan → now.
-async function assignPlanTx(tenantId, tierId, actor, { startsAt } = {}) {
+// Change a company's plan (D22, D23, D34, D40 to D42).
+// Paid plan, no option: starts at the next billing date (D22); nothing charged or credited now.
+// Paid plan, immediate: starts now; the difference is invoiced (upgrade) or kept as credit (downgrade).
+// Paid plan, chosen time: must be in the future and no later than the next billing date; same money rules then.
+// Free or no plan: starts now with a full first invoice (a free plan gets a Paid PKR 0 invoice).
+// A plan goes live when its activation invoice is paid. With nothing due now (free, a downgrade, no charge), it goes live at once.
+async function markLiveOrPending(client, sub, invoiceId, at) {
+  if (invoiceId) {
+    const { rows } = await client.query(`SELECT status FROM billing_invoices WHERE id = $1`, [invoiceId])
+    if (rows[0]?.status !== "paid") {
+      await client.query(`UPDATE billing_subscriptions SET activation_invoice_id = $2 WHERE id = $1`, [sub.id, invoiceId])
+      return
+    }
+  }
+  await goLive(client, sub.tenantId, sub.id, at)
+}
+
+async function assignPlanTx(tenantId, tierId, actor, { startsAt, immediate = false } = {}) {
   return withTransaction(async (client) => {
     await client.query(`SELECT pg_advisory_xact_lock(hashtext('billing:' || $1))`, [tenantId])
     await settleTx(client)
@@ -325,40 +387,72 @@ async function assignPlanTx(tenantId, tierId, actor, { startsAt } = {}) {
       await client.query(`DELETE FROM billing_subscriptions WHERE id = $1`, [scheduled.id])
     }
 
-    let start = startsAt ? new Date(startsAt) : new Date()
+    const now = new Date()
+    let start = startsAt ? new Date(startsAt) : now
     let replaces = null
+    let currentTier = null
+    let adjusts = false
+    let endNow = false
+    let detail = ''
     if (current) {
-      const currentTier = await loadTier(client, current.tierId)
+      currentTier = await loadTier(client, current.tierId)
       const paid = currentTier && currentTier.price > 0 && currentTier.kind !== 'enterprise'
       if (paid) {
-        const next = await nextBillingDate(client, current)
-        start = next ? new Date(`${next}T00:00:00Z`) : start
         replaces = current
-        // Upcoming invoice of the old plan is cancelled (rules R10).
-        await client.query(
-          `UPDATE billing_invoices SET status = 'cancelled', reason = 'Plan changed' WHERE subscription_id = $1 AND status = 'upcoming'`,
-          [current.id],
-        )
+        const next = await nextBillingDate(client, current)
+        if (immediate) {
+          start = now
+          adjusts = true
+          endNow = true
+        } else if (startsAt) {
+          if (start <= now) throw httpError(422, 'The chosen time must be in the future. Use immediate to change now.')
+          if (!next || isoDate(start) > next) throw httpError(422, `The chosen date cannot be later than the next billing date (${next || 'not set'}).`)
+          adjusts = true
+        } else {
+          start = next ? new Date(`${next}T00:00:00Z`) : start
+          // Upcoming invoice of the old plan is cancelled (rules R10).
+          await client.query(
+            `UPDATE billing_invoices SET status = 'cancelled', reason = 'Plan changed' WHERE subscription_id = $1 AND status = 'upcoming'`,
+            [current.id],
+          )
+        }
       } else {
         await client.query(`UPDATE billing_subscriptions SET status = 'ended', ends_at = now() WHERE id = $1`, [current.id])
       }
     }
 
-    const startDate = startsAt || replaces ? start.toISOString() : new Date().toISOString()
-    const sub = await activate(client, tenantId, tier, startDate, replaces ? 'scheduled' : 'active', actor)
-    if (!replaces) {
-      await startInvoices(client, { ...sub, tenantId }, tier, isoDate(startDate), actor)
+    const startDate = start.toISOString()
+    const isScheduled = Boolean(replaces) && !endNow
+    // The old plan ends before the new one starts, so only one plan is active at a time.
+    if (endNow) await client.query(`UPDATE billing_subscriptions SET status = 'ended', ends_at = $2 WHERE id = $1`, [current.id, startDate])
+    const sub = await activate(client, tenantId, tier, startDate, isScheduled ? 'scheduled' : 'active', actor)
+    if (adjusts) {
+      await client.query(`UPDATE billing_subscriptions SET adjusts_period = true WHERE id = $1`, [sub.id])
+    }
+    if (endNow) {
+      const r = await adjustForChange(client, { oldSub: current, oldTier: currentTier, newSub: { ...sub, tenantId }, newTier: tier, at: start })
+      detail = r.charge > 0
+        ? `An adjustment of PKR ${r.charge} is invoiced now (${r.breakdown}).`
+        : `PKR ${r.credit} is kept as credit and applied to your next invoice (${r.breakdown}).`
+      await markLiveOrPending(client, { ...sub, tenantId }, r.invoiceId, start)
+    } else if (isScheduled && adjusts) {
+      detail = `The change takes effect on ${isoDate(start)}. The price adjustment is invoiced or credited at that time.`
+    } else if (isScheduled) {
+      detail = `The new price applies from ${isoDate(start)}.`
+    } else if (!replaces) {
+      const invoiceId = await startInvoices(client, { ...sub, tenantId }, tier, isoDate(startDate), actor)
+      await markLiveOrPending(client, { ...sub, tenantId }, invoiceId, start)
     }
     await audit(
-      client, actor, replaces ? 'Plan change scheduled' : 'Plan assigned', 'company', tenantId, company.name,
+      client, actor, replaces ? (endNow ? 'Plan changed now' : 'Plan change scheduled') : 'Plan assigned', 'company', tenantId, company.name,
       current ? { tier: current.tierName } : null,
-      { tier: tier.name, kind: tier.kind, startsOn: isoDate(startDate) },
+      { tier: tier.name, kind: tier.kind, startsOn: isoDate(startDate), option: endNow ? 'immediate' : adjusts ? 'chosen' : replaces ? 'next_cycle' : 'new' },
     )
     await queueNotice(client, {
       tenantId, key: `plan:${sub.id}`, template: 'plan_changed',
-      vars: { plan: tier.name, effectiveOn: isoDate(startDate) },
+      vars: { plan: tier.name, effectiveOn: isoDate(startDate), detail },
     })
-    return { subscriptionId: sub.id, scheduledFor: replaces ? isoDate(startDate) : null }
+    return { subscriptionId: sub.id, scheduledFor: isScheduled ? isoDate(startDate) : null }
   })
 }
 
@@ -529,6 +623,7 @@ async function markPaidTx(id, input, actor) {
       `UPDATE billing_invoices SET status = 'paid', paid_at = $2::date, payment_method = $3, payment_reference = $4 WHERE id = $1`,
       [id, paidDate, method, reference],
     )
+    await goLiveForInvoice(client, id, new Date())
     await queueNotice(client, { tenantId: inv.tenant_id, invoiceId: id, key: `paid:${id}`, template: 'paid', vars: { invoiceId: inv.display_id, amount: inv.price, paidDate } })
     await audit(client, actor, 'Invoice marked paid', 'invoice', id, inv.display_id, { status: inv.status }, { status: 'paid', method, paidDate, reference })
     return { id, status: 'paid' }
@@ -624,10 +719,19 @@ async function settleTx(client, now = new Date()) {
     )
     if (!rows.length) break
     const s = rows[0]
+    const { rows: [old] } = await client.query(`SELECT id, tier_id AS "tierId" FROM billing_subscriptions WHERE tenant_id = $1 AND status = 'active'`, [s.tenantId])
+    const { rows: [flags] } = await client.query(`SELECT adjusts_period AS "adjusts" FROM billing_subscriptions WHERE id = $1`, [s.id])
     await client.query(`UPDATE billing_subscriptions SET status = 'ended', ends_at = $2 WHERE tenant_id = $1 AND status = 'active'`, [s.tenantId, s.startsAt])
     await client.query(`UPDATE billing_subscriptions SET status = 'active' WHERE id = $1`, [s.id])
     const tier = await loadTier(client, s.tierId)
-    await startInvoices(client, { id: s.id, tenantId: s.tenantId }, tier, isoDate(s.startsAt), 'system')
+    let invoiceId = null
+    if (flags?.adjusts && old) {
+      const oldTier = await loadTier(client, old.tierId)
+      invoiceId = (await adjustForChange(client, { oldSub: old, oldTier, newSub: { id: s.id, tenantId: s.tenantId }, newTier: tier, at: s.startsAt })).invoiceId
+    } else {
+      invoiceId = await startInvoices(client, { id: s.id, tenantId: s.tenantId }, tier, isoDate(s.startsAt), 'system')
+    }
+    await markLiveOrPending(client, { id: s.id, tenantId: s.tenantId }, invoiceId, s.startsAt)
   }
   // 2. Upcoming invoices whose issue date has come become Unpaid, and the next period is created.
   const { rows: due } = await client.query(
@@ -638,6 +742,17 @@ async function settleTx(client, now = new Date()) {
     [today],
   )
   for (const inv of due) {
+    // Credit from a cheaper plan change is applied when the invoice is issued (D41).
+    const { rows: [cr] } = await client.query(`SELECT credit::float8 AS credit FROM billing_subscriptions WHERE id = $1`, [inv.subscriptionId])
+    if (cr?.credit > 0 && inv.amount > 0) {
+      const r = applyCredit({ amount: inv.amount, credit: cr.credit })
+      await client.query(
+        `UPDATE billing_invoices SET price = $2, items = items || $3::jsonb WHERE id = $1`,
+        [inv.id, r.due, JSON.stringify([{ description: 'Credit from plan change', amount: -r.used }])],
+      )
+      await client.query(`UPDATE billing_subscriptions SET credit = $2 WHERE id = $1`, [inv.subscriptionId, r.remaining])
+      inv.amount = r.due
+    }
     await client.query(`UPDATE billing_invoices SET status = 'unpaid' WHERE id = $1`, [inv.id])
     await queueNotice(client, {
       tenantId: inv.tenantId, invoiceId: inv.id, key: `issued:${inv.id}`, template: 'issued',
@@ -656,6 +771,22 @@ async function settleTx(client, now = new Date()) {
   await client.query(`UPDATE billing_invoices SET status = 'overdue' WHERE status = 'unpaid' AND due_date < $1::date`, [today])
 
   // 4. Reminders (spec 6.1): 7 and 1 days before due, due today, and overdue on day 1, 7 and 14 (3 in total).
+  // Over-limit reminder, 24 hours before the 48-hour window ends (D27).
+  const { rows: windows } = await client.query(
+    `SELECT tenant_id AS "tenantId", min(first_seen_at) AS since FROM billing_over_limit GROUP BY tenant_id`,
+  )
+  // D30: after 48 hours over a limit, block the items beyond the plan (keeping the oldest).
+  for (const w of windows) await enforceOverLimit(client, w.tenantId, now)
+  for (const w of windows) {
+    const since = new Date(w.since)
+    const hoursOver = (now - since) / 3600000
+    if (hoursOver >= OVER_LIMIT_HOURS - 24) {
+      await queueNotice(client, {
+        tenantId: w.tenantId, key: `overlimit-reminder:${w.tenantId}:${since.toISOString()}`, template: 'over_limit_reminder',
+        vars: { hours: Math.max(0, Math.ceil(OVER_LIMIT_HOURS - hoursOver)) },
+      })
+    }
+  }
   const { rows: open } = await client.query(
     `SELECT i.id, i.tenant_id AS "tenantId", i.display_id AS "displayId", i.plan_name AS plan, i.price::float8 AS amount,
             i.due_date::text AS "dueDate", i.status
@@ -741,7 +872,32 @@ export const createManualInvoice = withEmails(createManualInvoiceTx)
 export const settleBilling = withEmails(settleBillingTx)
 
 // Starts the status and reminder job: once at boot, then hourly. Reads also run it, so it stays current.
-export function startBillingJob(intervalMs = 60 * 60 * 1000) {
+// Cancels a scheduled plan change before it takes effect (D35). The current plan continues.
+export async function cancelScheduled(tenantId, actor) {
+  return withTransaction(async (client) => {
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext('billing:' || $1))`, [tenantId])
+    const company = await loadCompany(client, tenantId)
+    const scheduled = await currentSubscription(client, tenantId, 'scheduled')
+    if (!scheduled) throw httpError(409, 'There is no scheduled plan change to cancel.')
+    const current = await currentSubscription(client, tenantId)
+    await client.query(`DELETE FROM billing_invoices WHERE subscription_id = $1 AND status = 'upcoming'`, [scheduled.id])
+    await client.query(`DELETE FROM billing_subscriptions WHERE id = $1`, [scheduled.id])
+    if (current) {
+      // The upcoming invoice of the current plan was cancelled when the change was scheduled; restore it.
+      await client.query(
+        `UPDATE billing_invoices SET status = 'upcoming', reason = NULL
+         WHERE subscription_id = $1 AND status = 'cancelled' AND reason = 'Plan changed' AND issue_date >= $2::date`,
+        [current.id, isoDate(new Date())],
+      )
+    }
+    await audit(client, actor, 'Scheduled plan change cancelled', 'company', tenantId, company.name,
+      { tier: scheduled.tierName }, { tier: current?.tierName || null })
+    return { cancelled: true, currentPlan: current?.tierName || null }
+  })
+}
+
+// Settles billing every 5 minutes, so timed plan changes apply close to their chosen time (D36).
+export function startBillingJob(intervalMs = 5 * 60 * 1000) {
   const run = () => settleBilling().catch((err) => console.error("[billing] status job failed:", err.message))
   run()
   return setInterval(run, intervalMs)

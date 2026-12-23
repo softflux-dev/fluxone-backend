@@ -40,6 +40,7 @@ import {
 import { notifyEmailChanged } from '../notifications/notifications.service.js'
 import { sendEmailUpdatedNotifications } from '../../mail/emailUpdated.service.js'
 import { assertIdentityAvailable } from '../../utils/identity.util.js'
+import { planPauseMessage } from '../super-admin/billing/billing.planblock.js'
 import { query as dbQuery } from '../../config/db.js'
 
 function publicUser(user) {
@@ -162,6 +163,9 @@ export async function login(req, res) {
           'This branch is blocked. You cannot log in until an administrator opens it again.',
           403,
         )
+      }
+      if (!candidate.isActive && candidate.planBlockedBy) {
+        return fail(res, await planPauseMessage(), 403, { code: 'PLAN_BLOCKED' })
       }
       if (!candidate.isActive) {
         await recordLoginFailure(loginId, ip)

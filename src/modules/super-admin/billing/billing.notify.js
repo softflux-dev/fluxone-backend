@@ -32,7 +32,19 @@ const TEMPLATES = {
   }),
   plan_changed: (v) => ({
     subject: `Your plan has been changed to ${v.plan}`,
-    text: `Hello ${v.name}, your plan has been changed to ${v.plan}, effective ${v.effectiveOn}. For questions, contact ${v.supportEmail} or ${v.supportPhone}.`,
+    text: `Hello ${v.name}, your plan has been changed to ${v.plan}, effective ${v.effectiveOn}. ${v.detail || ''} For questions, contact ${v.supportEmail} or ${v.supportPhone}.`,
+  }),
+  over_limit_started: (v) => ({
+    subject: 'Your company is over its plan limit',
+    text: `Hello ${v.name}, the number of ${v.item} is over the limit of your plan ${v.plan}. You have ${v.hours} hours to reduce it. New items cannot be added after that. Contact ${v.supportEmail} or ${v.supportPhone} for help.`,
+  }),
+  over_limit_reminder: (v) => ({
+    subject: 'Reminder: your company is still over its plan limit',
+    text: `Hello ${v.name}, your company is still over its plan limit. About ${v.hours} hours are left before new items are blocked. Reduce the items or contact ${v.supportEmail} or ${v.supportPhone}.`,
+  }),
+  free_plan: (v) => ({
+    subject: `Your Flux One plan ${v.plan} is free`,
+    text: `Hello ${v.name}, your plan ${v.plan} is free. No payment is needed. Invoice ${v.invoiceId} of PKR 0 is recorded as Paid. For questions, contact ${v.supportEmail} or ${v.supportPhone}.`,
   }),
   usage_warning: (v) => ({
     subject: `You have used ${v.percent}% of your ${v.item} limit`,
