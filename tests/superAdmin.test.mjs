@@ -95,11 +95,16 @@ test('rejection email carries the request ID and the Super Admin reason, and esc
 
 test('block / unblock emails use the SRS messages', () => {
   const blocked = buildCompanyAccessEmail({ recipientName: 'Ayesha', companyName: 'Acme', blocked: true })
-  const open = buildCompanyAccessEmail({ recipientName: 'Ayesha', companyName: 'Acme', blocked: false })
+  const resetLink = 'https://company.example/set-password?token=fixture'
+  const open = buildCompanyAccessEmail({ recipientName: 'Ayesha', companyName: 'Acme', blocked: false, resetLink, expiresInHours: 72 })
   assert.equal(blocked.subject, 'Your Flux One Account Has Been Suspended')
   assert.ok(blocked.text.includes('Your Flux One account has been suspended. Please contact support.'))
   assert.equal(open.subject, 'Your Flux One Account Has Been Restored')
-  assert.ok(open.text.includes('Your Flux One account has been restored. You can now log in.'))
+  assert.doesNotMatch(blocked.html, /href=/i)
+  assert.doesNotMatch(blocked.text, /https?:\/\//)
+  assert.ok(open.text.includes(resetLink))
+  assert.ok(open.text.includes('72 hours'))
+  assert.match(open.html, /Reset Password/)
 })
 
 test('new change request email tells the Super Admin who asked for what', () => {

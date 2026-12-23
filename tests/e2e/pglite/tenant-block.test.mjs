@@ -5,6 +5,7 @@ import { once } from 'node:events'
 import { readdir, readFile } from 'node:fs/promises'
 import test from 'node:test'
 import bcrypt from 'bcryptjs'
+import nodemailer from 'nodemailer'
 import { PGlite } from '@electric-sql/pglite'
 import { PGLiteSocketServer } from '@electric-sql/pglite-socket'
 import './single-connection.mjs'
@@ -58,12 +59,35 @@ test('company block immediately denies every tenant role and commits with sessio
     "INSERT INTO super_admins (full_name, email, password_hash) VALUES ('Platform Admin','platform@example.com',$1)",
     [hash],
   )
+  await db.query(
+    "INSERT INTO users (tenant_id, role_id, full_name, email, password_hash, created_at) VALUES ($1,3,'Second Admin','second@example.com',$2,now() + interval '1 second')",
+    [company.id, hash],
+  )
+  const emails = []
+  let failDelivery = false
+  let deliveryFailures = 0
+  const originalTransport = nodemailer.createTransport
+  nodemailer.createTransport = () => ({
+    sendMail: async (message) => {
+      if (failDelivery && message.subject.includes('Restored')) {
+        deliveryFailures++
+        throw new Error('test SMTP delivery failure')
+      }
+      emails.push(message)
+    },
+  })
+  t.after(() => { nodemailer.createTransport = originalTransport })
   await pg.start()
   Object.assign(process.env, {
     DATABASE_URL: `postgres://test:test@127.0.0.1:${pg.server.address().port}/test`,
     REDIS_URL: '',
     REDIS_URI: '',
     SESSION_SLIDING: 'true',
+    CLIENT_ORIGIN: 'https://company.example.test, https://super.example.test',
+    SMTP_HOST: 'smtp.example.test',
+    SMTP_USER: 'fixture',
+    SMTP_PASS: 'fixture',
+    RATE_LIMIT_AUTH_MAX: '200',
   })
   const { app } = await import('../../../src/app.js')
   pool = (await import('../../../src/config/db.js')).pool
@@ -82,7 +106,7 @@ test('company block immediately denies every tenant role and commits with sessio
     })
     return { status: response.status, body: await response.json() }
   }
-  const login = (id) => request('auth/login', { body: { id, password } })
+  const login = (id, candidate = password) => request('auth/login', { body: { id, password: candidate } })
   const platform = await request('super-admin/auth/login', { body: { email: 'platform@example.com', password } })
   assert.equal(platform.status, 200)
   const action = (verb) => request(`super-admin/companies/${company.id}/${verb}`, { body: {}, token: platform.body.data.token })
@@ -143,7 +167,95 @@ test('company block immediately denies every tenant role and commits with sessio
     assertBlocked(await login(email))
   }
   assert.equal((await request('auth/me', { token: otherToken })).status, 200)
-  assert.equal((await action('unblock')).status, 200)
+  const suspended = emails.find((message) => message.subject.includes('Suspended'))
+  assert.ok(suspended)
+  assert.doesNotMatch(suspended.text, /https?:\/\//)
+  assert.doesNotMatch(suspended.html, /href=/i)
+
+  // A token write failure rolls back the status, credentials, and invite invalidation.
+  await pool.query(`CREATE FUNCTION fail_unblock_invite() RETURNS trigger AS $$
+    BEGIN RAISE EXCEPTION 'test invite insert failure'; END; $$ LANGUAGE plpgsql`)
+  await pool.query(`CREATE TRIGGER fail_unblock_invite BEFORE INSERT ON password_resets
+    FOR EACH ROW EXECUTE FUNCTION fail_unblock_invite()`)
+  assert.equal((await action('unblock')).status, 500)
+  const { rows: [rollback] } = await pool.query(
+    'SELECT t.status, u.password_hash = $2 AS same_hash, u.password_set FROM users u JOIN tenants t ON t.id=u.tenant_id WHERE u.id=$1',
+    [admin.id, hash],
+  )
+  assert.deepEqual(rollback, { status: 'blocked', same_hash: true, password_set: true })
+  assert.equal(emails.filter((message) => message.subject.includes('Restored')).length, 0)
+  await pool.query('DROP TRIGGER fail_unblock_invite ON password_resets')
+
+  async function unblockAndGetToken() {
+    const result = await action('unblock')
+    assert.equal(result.status, 200)
+    assert.equal(result.body.data.passwordSet, false)
+    const email = emails.filter((message) => message.subject.includes('Restored')).at(-1)
+    assert.equal(email.to, first.email)
+    assert.match(email.html, /Reset Password/)
+    assert.match(email.text, /72 hours/)
+    const link = new URL(email.text.match(/https:\/\/\S+/)[0])
+    assert.equal(link.origin, 'https://company.example.test')
+    assert.equal(link.pathname, '/set-password')
+    const { rows: [invite] } = await pool.query(
+      "SELECT (expires_at - now()) BETWEEN interval '71 hours 59 minutes' AND interval '72 hours' AS correct_expiry FROM password_resets WHERE user_id=$1 AND purpose='invite' AND used_at IS NULL",
+      [admin.id],
+    )
+    assert.equal(invite.correct_expiry, true)
+    return link.searchParams.get('token')
+  }
+
+  const firstToken = await unblockAndGetToken()
   for (const { token } of sessions) assert.equal((await request('auth/me', { token })).status, 401)
-  assert.equal((await login(first.email)).status, 200)
+  const old = await login(first.email)
+  assert.equal(old.status, 401)
+  assert.equal(old.body.error, 'Invalid id or password')
+  assert.equal((await login('second@example.com')).status, 200)
+  assert.equal((await login('other@example.com')).status, 200)
+  for (const role of roles.slice(1)) assert.equal((await login(role.email)).status, 200)
+
+  const reset = (token, newPassword) => request('auth/set-password', { body: { token, password: newPassword } })
+  const nextPassword = 'New company password 21!'
+  assert.equal((await request('auth/set-password/' + firstToken)).status, 200)
+  assert.equal((await reset(firstToken, nextPassword)).status, 200)
+  assert.equal((await request('auth/set-password/' + firstToken)).status, 410)
+  assert.equal((await reset(firstToken, nextPassword)).status, 410)
+  assert.equal((await login(first.email)).status, 401)
+  assert.equal((await login(first.email, nextPassword)).status, 200)
+
+  assert.equal((await action('block')).status, 200)
+  const expiredToken = await unblockAndGetToken()
+  assert.equal((await login(first.email, nextPassword)).status, 401)
+  await pool.query("UPDATE password_resets SET expires_at=now() - interval '1 second' WHERE user_id=$1 AND used_at IS NULL", [admin.id])
+  assert.equal((await reset(expiredToken, 'Replacement password 23!')).status, 410)
+
+  // A subsequent unblock expires any previous invite, including an unused one.
+  assert.equal((await action('block')).status, 200)
+  const lastToken = await unblockAndGetToken()
+  assert.notEqual(lastToken, expiredToken)
+  assert.equal((await reset(expiredToken, 'Replacement password 23!')).status, 410)
+  const finalPassword = 'Final company password 24!'
+  assert.equal((await reset(lastToken, finalPassword)).status, 200)
+  assert.equal((await login(first.email, finalPassword)).status, 200)
+
+  assert.equal((await action('block')).status, 200)
+  const previousMode = process.env.NODE_ENV
+  const previousOrigin = process.env.CLIENT_ORIGIN
+  try {
+    process.env.NODE_ENV = 'production'
+    process.env.CLIENT_ORIGIN = 'http://localhost:5173, https://company.example.test'
+    assert.equal((await action('unblock')).status, 500)
+    assert.equal((await pool.query('SELECT status FROM tenants WHERE id=$1', [company.id])).rows[0].status, 'blocked')
+  } finally {
+    if (previousMode === undefined) delete process.env.NODE_ENV
+    else process.env.NODE_ENV = previousMode
+    process.env.CLIENT_ORIGIN = previousOrigin
+  }
+  failDelivery = true
+  const failedEmail = await action('unblock')
+  assert.equal(failedEmail.status, 200)
+  assert.equal(failedEmail.body.data.status, 'active')
+  assert.equal(failedEmail.body.data.passwordSet, false)
+  assert.equal(deliveryFailures, 1)
+  assert.equal((await login(first.email, finalPassword)).status, 401)
 })

@@ -167,7 +167,7 @@ export const expireOpenInvites = (run, userId) =>
   run(`UPDATE password_resets SET used_at = now() WHERE user_id = $1 AND purpose = 'invite' AND used_at IS NULL`, [userId])
 
 export const createInvite = (run, { userId, tenantId, tokenHash, expiresAt }) =>
-  run(`INSERT INTO password_resets (user_id, tenant_id, token_hash, expires_at, purpose) VALUES ($1,$2,$3,$4,'invite')`, [userId, tenantId, tokenHash, expiresAt])
+  run(`INSERT INTO password_resets (user_id, tenant_id, token_hash, expires_at, purpose) VALUES ($1,$2,$3,$4::timestamptz,'invite')`, [userId, tenantId, tokenHash, expiresAt])
 
 export async function findInvite(tokenHash, run = query) {
   const { rows } = await run(

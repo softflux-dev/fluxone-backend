@@ -32,9 +32,28 @@ const normSpaces = (s) => String(s || '').trim().replace(/\s+/g, ' ').toLowerCas
 const inFlight = (p) => p.catch((e) => console.error('[super-admin] background task failed:', e?.message))
 const publicAdmin = (a) => ({ id: a.id, name: a.name, email: a.email, phone: a.phone || '', designation: a.designation || '', image: normalizeImageUrl(a.image), role: 'super_admin' })
 
-function inviteLink(token) {
-  const base = (process.env.CLIENT_ORIGIN || 'http://localhost:5173').split(',')[0].trim().replace(/\/$/, '')
+function createPlaceholderPasswordHash() {
+  return bcrypt.hash(crypto.randomBytes(24).toString('base64url'), BCRYPT_COST)
+}
+
+function firstClientOrigin() {
+  return (process.env.CLIENT_ORIGIN || '').split(',')[0].trim().replace(/\/$/, '')
+}
+
+function inviteLink(token, base = firstClientOrigin() || 'http://localhost:5173') {
   return `${base}/set-password?token=${encodeURIComponent(token)}`
+}
+
+function unblockLinkOrigin() {
+  const base = firstClientOrigin()
+  if (process.env.NODE_ENV !== 'production') return base || 'http://localhost:5173'
+  let url
+  try { url = new URL(base) } catch { /* Report invalid configuration below. */ }
+  if (url?.protocol !== 'https:' || url.origin !== base ||
+      /^(localhost|127\.|0\.0\.0\.0$|\[::1\]$)/i.test(url.hostname)) {
+    throw httpError(500, 'Configure the company app HTTPS origin before restoring access.')
+  }
+  return base
 }
 
 // Writes a fresh 72h invite (earlier ones stop working) and returns the raw token for the email.
@@ -190,7 +209,7 @@ export async function createCompany(req, res) {
         [b.name.replace(/\s+/g, ' '), slugify(b.name), b.industry, b.description, b.country, b.state, b.city, b.address, b.currency],
       )
       // Unusable random hash until the admin sets a password from the invite link.
-      const passwordHash = await bcrypt.hash(crypto.randomBytes(24).toString('base64url'), BCRYPT_COST)
+      const passwordHash = await createPlaceholderPasswordHash()
       const { rows: [u] } = await run(
         `INSERT INTO users (tenant_id, role_id, full_name, email, password_hash, phone, designation, is_active, password_set)
          VALUES ($1,$2,$3,$4,$5,NULLIF($6,''),NULLIF($7,''),true,false) RETURNING id`,
@@ -285,21 +304,51 @@ export async function setBlocked(req, res, blocked) {
   const { id } = req.validated.params
   const reason = blocked ? req.validated.body?.reason || '' : ''
   try {
+    const resetOrigin = blocked ? null : unblockLinkOrigin()
+    const placeholderHash = blocked ? null : await createPlaceholderPasswordHash()
+    let resetLink
     const company = await withTransaction(async (client) => {
       const run = (sql, params) => client.query(sql, params)
       const { rows } = await run(`SELECT status FROM tenants WHERE id = $1 FOR UPDATE`, [id])
       if (!rows[0]) throw httpError(404, 'Company not found')
       if ((rows[0].status === 'blocked') === blocked) throw httpError(409, blocked ? 'This company is already blocked' : 'This company is not blocked')
       await run(`UPDATE tenants SET status=$2, blocked_reason=NULLIF($3,''), blocked_at=CASE WHEN $4::boolean THEN now() END WHERE id=$1`, [id, blocked ? 'blocked' : 'active', reason, blocked])
-      if (blocked) await revokeAllForTenant(id, run)
-      await m.logAudit(run, id, blocked ? 'Account Blocked' : 'Account Unblocked', 'super_admin', blocked ? reason || 'Every user of this company lost access.' : 'Access restored for every user.')
+
+      if (blocked) {
+        await revokeAllForTenant(id, run)
+      } else {
+        const current = await m.getCompany(id, run)
+        const userId = current?.admin.id
+        if (!userId) throw httpError(409, 'This company has no Company Admin to reset')
+        const { rowCount } = await run(
+          `UPDATE users SET password_hash = $3, password_set = false
+            WHERE id = $1 AND tenant_id = $2 AND role_id = $4`,
+          [userId, id, placeholderHash, ROLE_IDS[ROLES.B2B_ADMIN]],
+        )
+        if (rowCount !== 1) throw httpError(409, 'The Company Admin account could not be updated')
+        const token = await issueInvite(run, { userId, tenantId: id })
+        resetLink = inviteLink(token, resetOrigin)
+      }
+
+      const note = blocked
+        ? reason || 'Every user of this company lost access.'
+        : 'Company access restored. Password reset required for the designated Company Admin.'
+      await m.logAudit(run, id, blocked ? 'Account Blocked' : 'Account Unblocked', 'super_admin', note)
       return m.getCompany(id, run)
     })
-    // Sessions were already revoked inside the transaction above (every role of the company).
+
     broadcastTenantBlock(id, blocked)
-    const current = await m.getCompany(id)
-    inFlight(sendCompanyAccessEmail({ toEmail: current.admin.email, recipientName: current.admin.name, companyName: current.name, blocked }))
-    return success(res, current)
+    inFlight(sendCompanyAccessEmail({
+      toEmail: company.admin.email,
+      recipientName: company.admin.name,
+      companyName: company.name,
+      blocked,
+      resetLink,
+      expiresInHours: INVITE_TTL_HOURS,
+    }).then((result) => {
+      if (!blocked && !result.sent) console.error('[super-admin] Unblock reset email was not delivered', { tenantId: id, stubbed: result.stubbed })
+    }))
+    return success(res, company)
   } catch (err) {
     return failFromError(res, err, 'Could not update the company status')
   }

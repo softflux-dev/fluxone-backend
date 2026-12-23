@@ -75,8 +75,19 @@ export function buildChangeRejectedEmail({ recipientName, companyName, requestRe
 }
 
 // Sent to the Company Admin when the Super Admin blocks or restores the company (SRS 5.5).
-export function buildCompanyAccessEmail({ recipientName, companyName, blocked }) {
+export function buildCompanyAccessEmail({ recipientName, companyName, blocked, resetLink, expiresInHours }) {
   const name = recipientName || 'there'
+  if (!blocked && resetLink) {
+    const subject = 'Your Flux One Account Has Been Restored'
+    const message = 'Your Flux One account has been restored. Reset your password before signing in.'
+    const expiry = `This link is valid for ${expiresInHours} hours and can be used once.`
+    return mail({
+      subject,
+      companyName,
+      lines: [`Hello ${name},`, message, `Reset your password: ${resetLink}`, expiry],
+      html: `${heading('Your account has been restored')}${para(message)}${emailButton(resetLink, 'Reset Password')}${para(expiry)}`,
+    })
+  }
   const msg = blocked ? 'Your Flux One account has been suspended. Please contact support.' : 'Your Flux One account has been restored. You can now log in.'
   const subject = blocked ? 'Your Flux One Account Has Been Suspended' : 'Your Flux One Account Has Been Restored'
   return mail({ subject, lines: [`Hello ${name},`, `${msg} (Company: ${companyName})`], companyName,
