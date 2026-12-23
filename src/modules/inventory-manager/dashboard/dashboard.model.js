@@ -30,12 +30,7 @@ export async function getOverviewKpis(tenantId, { branchId = null } = {}) {
             )
         ) AS "totalSubCategories",
         (
-          SELECT count(*)::int
-          FROM products
-          WHERE tenant_id = $1
-            AND status = 'active'
-            AND type IS DISTINCT FROM 'variant'
-            AND ($2::uuid IS NULL OR branch_id = $2)
+          SELECT count(*)::int ${DASHBOARD_PRODUCTS_SQL}
         ) AS "totalItems",
         stock.*,
         (
