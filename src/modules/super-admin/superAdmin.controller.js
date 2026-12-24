@@ -192,7 +192,10 @@ async function assertUnique(run, { name, adminEmail, exceptTenantId = null, exce
 }
 
 export async function createCompany(req, res) {
-  const b = req.validated.body
+  const {
+    name, industry, description, country, state, city, address, currency,
+    adminName, adminEmail, adminPhone, adminDesignation,
+  } = req.validated.body
   try {
     let token
     const company = await withTransaction(async (client) => {
@@ -200,26 +203,26 @@ export async function createCompany(req, res) {
       // One writer at a time so two simultaneous requests cannot both pass the duplicate check.
       await run(`SELECT pg_advisory_xact_lock(hashtext('super-admin:company-identity'))`)
       await assertUnique(run, {
-        name: b.name, adminEmail: b.adminEmail, emailConflictMessage: 'An account with this email already exists.',
+        name: name, adminEmail: adminEmail, emailConflictMessage: 'An account with this email already exists.',
       })
 
       const { rows: [t] } = await run(
         `INSERT INTO tenants (name, slug, industry, description, country, state, city, address, default_currency, currency_locked, status)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,true,'active') RETURNING id`,
-        [b.name.replace(/\s+/g, ' '), slugify(b.name), b.industry, b.description, b.country, b.state, b.city, b.address, b.currency],
+        [name.replace(/\s+/g, ' '), slugify(name), industry, description, country, state, city, address, currency],
       )
       // Unusable random hash until the admin sets a password from the invite link.
       const passwordHash = await createPlaceholderPasswordHash()
       const { rows: [u] } = await run(
         `INSERT INTO users (tenant_id, role_id, full_name, email, password_hash, phone, designation, is_active, password_set)
          VALUES ($1,$2,$3,$4,$5,NULLIF($6,''),NULLIF($7,''),true,false) RETURNING id`,
-        [t.id, ROLE_IDS[ROLES.B2B_ADMIN], b.adminName, b.adminEmail, passwordHash, b.adminPhone, b.adminDesignation],
+        [t.id, ROLE_IDS[ROLES.B2B_ADMIN], adminName, adminEmail, passwordHash, adminPhone, adminDesignation],
       )
       token = await issueInvite(run, { userId: u.id, tenantId: t.id })
-      await m.logAudit(run, t.id, 'Account Created', 'super_admin', `Set-password link emailed to ${b.adminEmail}.`)
+      await m.logAudit(run, t.id, 'Account Created', 'super_admin', `Set-password link emailed to ${adminEmail}.`)
       return m.getCompany(t.id, run)
     })
-    inFlight(sendSetPasswordEmail({ toEmail: b.adminEmail, recipientName: b.adminName, companyName: company.name, link: inviteLink(token), expiresInHours: INVITE_TTL_HOURS }))
+    inFlight(sendSetPasswordEmail({ toEmail: adminEmail, recipientName: adminName, companyName: company.name, link: inviteLink(token), expiresInHours: INVITE_TTL_HOURS }))
     return success(res, company, 201)
   } catch (err) {
     if (err?.apiCode === 'COMPANY_NAME_EXISTS') return fail(res, err.message, err.status, { code: err.apiCode })

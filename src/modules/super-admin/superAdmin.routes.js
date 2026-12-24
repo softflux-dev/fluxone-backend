@@ -37,7 +37,7 @@ router.get('/events', c2.events)
 
 router.get('/dashboard', h(c.dashboard))
 router.get('/companies', validate(v.listCompaniesSchema), h(c.listCompanies))
-router.post('/companies', validate(v.createCompanySchema), h(c.createCompany))
+router.post('/companies', validate(v.createCompanySchema, { errorStatus: 400 }), h(c.createCompany))
 router.get('/companies/:id', validate(v.companyLookupSchema), h(c.companyDetail))
 router.patch('/companies/:id', upload.single('adminImage'), validate(v.updateCompanySchema), h(c.updateCompany))
 router.get('/companies/:id/history', validate(v.companyLookupSchema), h(c.companyHistory))

@@ -11,7 +11,7 @@ function formatIssue(issue) {
   return path ? `${path}: ${message}` : message
 }
 
-export function validate(schema) {
+export function validate(schema, { errorStatus = 422 } = {}) {
   return async (req, res, next) => {
     await resolveWebRecordForm(req)
     const parsed = schema.safeParse({
@@ -21,9 +21,9 @@ export function validate(schema) {
     })
 
     if (!parsed.success) {
-      // Log full Zod issues for server-side debugging of 422s
-      console.warn('[validate] 422', JSON.stringify(parsed.error.issues))
-      return error(res, formatIssue(parsed.error.issues?.[0]), 422)
+      // Log full Zod issues for server-side debugging.
+      console.warn('[validate]', errorStatus, JSON.stringify(parsed.error.issues))
+      return error(res, formatIssue(parsed.error.issues?.[0]), errorStatus)
     }
 
     req.validated = parsed.data
