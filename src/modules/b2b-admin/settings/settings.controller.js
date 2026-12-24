@@ -13,6 +13,7 @@ export async function devicesList(req, res) {
   return success(res, {
     ...paginatedResult(result.items, result),
     stats: {
+      branchCounts: result.branchCounts,
       total: result.registered ?? result.total,
       active: result.active,
       blocked: result.blocked,

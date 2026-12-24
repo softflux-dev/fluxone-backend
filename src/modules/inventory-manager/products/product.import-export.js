@@ -636,7 +636,6 @@ async function importOneBundle(
     categoryCache,
   )
   const offerId = await findOfferIdByName(tenantId, parentRow.offerName, branchId)
-  const taxIds = await resolveTaxIdsForRow(tenantId, parentRow)
 
   return createProduct(tenantId, {
     name,
@@ -660,7 +659,7 @@ async function importOneBundle(
         ? undefined
         : Number(parentRow.discountPercent),
     offerId,
-    taxIds,
+    taxPercent: parentRow.taxPercent,
     status: normalizeStatus(parentRow.status),
     dailyPriceChange: Boolean(parentRow.dailyPriceChange),
     bundleItems,

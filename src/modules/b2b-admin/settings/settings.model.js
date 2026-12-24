@@ -8,7 +8,7 @@ import {
 import { conversionFactor } from '../../../utils/fx.util.js'
 import { normalizeImageUrl } from '../../../utils/uploadUrl.util.js'
 
-// Map assigned BM hardware → Admin System Access row
+// Map branch hardware → Admin System Access row
 function mapDeviceRow(row) {
   if (!row) return null
   return {
@@ -33,13 +33,22 @@ function mapDeviceRow(row) {
   }
 }
 
-// Shared FROM/JOIN: only hardware currently assigned to a staff member
-const ASSIGNED_HARDWARE_FROM = `
+// A shared device can have multiple holders. Keep one row per hardware ID.
+const HARDWARE_FROM = `
   FROM branch_hardware h
-  INNER JOIN staff s
-    ON s.tenant_id = h.tenant_id
-   AND s.hardware_device_id = h.id::text
-  INNER JOIN users u
+  LEFT JOIN staff s ON s.tenant_id = h.tenant_id AND s.id = (
+    SELECT st.id
+    FROM staff st
+    LEFT JOIN hardware_allocations a
+      ON a.tenant_id = h.tenant_id AND a.branch_id = h.branch_id
+     AND a.hardware_id = h.id AND a.staff_id = st.id AND a.status = 'active'
+    WHERE st.tenant_id = h.tenant_id AND st.branch_id = h.branch_id
+      AND st.status NOT IN ('inactive', 'blocked')
+      AND (st.hardware_device_id = h.id::text OR a.hardware_id IS NOT NULL)
+    ORDER BY (a.hardware_id IS NULL) DESC, st.id
+    LIMIT 1
+  )
+  LEFT JOIN users u
     ON u.id = s.user_id
    AND u.tenant_id = s.tenant_id
   LEFT JOIN designations d
@@ -50,7 +59,7 @@ const ASSIGNED_HARDWARE_FROM = `
    AND b.tenant_id = h.tenant_id
 `
 
-const ASSIGNED_HARDWARE_SELECT = `
+const HARDWARE_SELECT = `
   h.id,
   h.name AS "deviceName",
   h.code AS "hardwareCode",
@@ -81,20 +90,21 @@ export async function listDevices(tenantId, filters = {}) {
   const hardwareType =
     filters.type && filters.type !== 'all' ? String(filters.type).trim() : null
 
-  // Stats mirror list scope (branch filter applies when set)
+  // Keep the branch picker totals available even when one branch is selected.
   const { rows: statsRows } = await tenantQuery(
     tenantId,
     `
       SELECT
+        h.branch_id AS "branchId",
         count(*)::int AS total,
         count(*) FILTER (WHERE h.access_status = 'active')::int AS active,
         count(*) FILTER (WHERE h.access_status = 'blocked')::int AS blocked
-      ${ASSIGNED_HARDWARE_FROM}
+      FROM branch_hardware h
       WHERE h.tenant_id = $1
-        AND ($2::uuid IS NULL OR h.branch_id = $2)
         AND COALESCE(h.is_active, true) = true
+      GROUP BY h.branch_id
     `,
-    [branchId],
+    [],
   )
 
   // clean and optimized code — search + status + hardware type filters
@@ -120,7 +130,7 @@ export async function listDevices(tenantId, filters = {}) {
     tenantId,
     `
       SELECT count(*)::int AS total
-      ${ASSIGNED_HARDWARE_FROM}
+      ${HARDWARE_FROM}
       WHERE h.tenant_id = $1
         AND ($2::uuid IS NULL OR h.branch_id = $2)
         ${searchAndStatus}
@@ -131,22 +141,31 @@ export async function listDevices(tenantId, filters = {}) {
   const { rows } = await tenantQuery(
     tenantId,
     `
-      SELECT ${ASSIGNED_HARDWARE_SELECT}
-      ${ASSIGNED_HARDWARE_FROM}
+      SELECT ${HARDWARE_SELECT}
+      ${HARDWARE_FROM}
       WHERE h.tenant_id = $1
         AND ($2::uuid IS NULL OR h.branch_id = $2)
         ${searchAndStatus}
       ORDER BY
         CASE WHEN h.access_status = 'active' THEN 0 ELSE 1 END,
         h.created_at DESC,
-        h.name ASC
+        h.name ASC, h.id ASC
       LIMIT $6 OFFSET $7
     `,
     [branchId, status, hardwareType, q, limit, offset],
   )
 
-  const stats = statsRows[0] || { total: 0, active: 0, blocked: 0 }
+  const stats = { total: 0, active: 0, blocked: 0 }
+  const branchCounts = {}
+  for (const row of statsRows) {
+    branchCounts[row.branchId] = row.total
+    if (branchId && row.branchId !== branchId) continue
+    stats.total += row.total
+    stats.active += row.active
+    stats.blocked += row.blocked
+  }
   return {
+    branchCounts,
     items: rows.map(mapDeviceRow),
     total: countRows[0]?.total || 0,
     active: stats.active || 0,
@@ -158,7 +177,7 @@ export async function listDevices(tenantId, filters = {}) {
 }
 
 export async function updateDeviceStatus(tenantId, id, status) {
-  // Block / authorize BM-assigned hardware (shared with branch manager)
+  // Block / authorize branch hardware (shared with branch manager)
   const { rows } = await tenantQuery(
     tenantId,
     `
@@ -180,46 +199,15 @@ export async function updateDeviceStatus(tenantId, id, status) {
   const { rows: full } = await tenantQuery(
     tenantId,
     `
-      SELECT ${ASSIGNED_HARDWARE_SELECT}
-      ${ASSIGNED_HARDWARE_FROM}
+      SELECT ${HARDWARE_SELECT}
+      ${HARDWARE_FROM}
       WHERE h.tenant_id = $1 AND h.id = $2
       LIMIT 1
     `,
     [id],
   )
 
-  // Device may exist but be unassigned — still return a minimal row
-  if (full[0]) return mapDeviceRow(full[0])
-
-  const { rows: bare } = await tenantQuery(
-    tenantId,
-    `
-      SELECT
-        h.id,
-        h.name AS "deviceName",
-        h.code AS "hardwareCode",
-        h.display_id AS "hardwareDisplayId",
-        h.type AS "hardwareType",
-        h.image_url AS "imageUrl",
-        h.branch_id AS "branchId",
-        b.name AS "branchName",
-        NULL::uuid AS "staffId",
-        NULL::text AS "employeeImageUrl",
-        NULL::text AS "designation",
-        NULL::text AS "userEmail",
-        'Unassigned'::text AS "userName",
-        h.access_status AS status,
-        h.created_at AS "lastActiveAt",
-        h.created_at AS "createdAt"
-      FROM branch_hardware h
-      LEFT JOIN branches b ON b.id = h.branch_id AND b.tenant_id = h.tenant_id
-      WHERE h.tenant_id = $1 AND h.id = $2
-      LIMIT 1
-    `,
-    [id],
-  )
-
-  return mapDeviceRow(bare[0])
+  return mapDeviceRow(full[0])
 }
 
 // Tenant default currency (display default across the company)
