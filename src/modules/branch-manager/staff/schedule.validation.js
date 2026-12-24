@@ -5,14 +5,20 @@ import { z } from 'zod'
 export const WEEK_DAYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun']
 
 function parseTimeToMinutes(value) {
+  const seconds = parseTimeToSeconds(value)
+  return seconds == null ? null : Math.floor(seconds / 60)
+}
+
+function parseTimeToSeconds(value) {
   if (value == null || value === '') return null
   const text = String(value).trim()
   const match = text.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/)
   if (!match) return null
   const hours = Number(match[1])
   const minutes = Number(match[2])
-  if (hours > 23 || minutes > 59) return null
-  return hours * 60 + minutes
+  const seconds = Number(match[3] || 0)
+  if (hours > 23 || minutes > 59 || seconds > 59) return null
+  return (hours * 60 + minutes) * 60 + seconds
 }
 
 function hasValue(value) {
@@ -171,8 +177,8 @@ export function refineStaffSchedule(body, ctx) {
   }
 
   if (hasStart && hasEnd) {
-    const start = parseTimeToMinutes(body.scheduleStart)
-    const end = parseTimeToMinutes(body.scheduleEnd)
+    const start = parseTimeToSeconds(body.scheduleStart)
+    const end = parseTimeToSeconds(body.scheduleEnd)
     if (start == null || end == null) return
     if (start >= end) {
       ctx.addIssue({
@@ -194,10 +200,10 @@ export function refineStaffSchedule(body, ctx) {
 
   if (!hasBreakStart) return
 
-  const start = parseTimeToMinutes(body.scheduleStart)
-  const end = parseTimeToMinutes(body.scheduleEnd)
-  const breakStart = parseTimeToMinutes(body.scheduleBreakStart)
-  const breakEnd = parseTimeToMinutes(body.scheduleBreakEnd)
+  const start = parseTimeToSeconds(body.scheduleStart)
+  const end = parseTimeToSeconds(body.scheduleEnd)
+  const breakStart = parseTimeToSeconds(body.scheduleBreakStart)
+  const breakEnd = parseTimeToSeconds(body.scheduleBreakEnd)
 
   if (!hasStart || !hasEnd) {
     ctx.addIssue({
@@ -218,11 +224,26 @@ export function refineStaffSchedule(body, ctx) {
     })
   }
 
-  if (breakStart < start || breakEnd > end) {
+  if (start < end && breakStart <= start && breakEnd >= end) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'This break covers the entire shift. Please request leave instead.',
+      path: ['body', 'scheduleBreakEnd'],
+    })
+  } else if (breakStart < start || breakEnd > end) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
       message: 'Break must fall within the shift (between start and end)',
       path: ['body', 'scheduleBreakStart'],
     })
+  } else if (breakEnd - breakStart > 2 * 60 * 60) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'Breaks cannot exceed 2 hours.',
+      path: ['body', 'scheduleBreakEnd'],
+    })
   }
 }
+
+// A shift-only update can invalidate a previously saved break.
+export const mergedScheduleSchema = z.object({}).passthrough().superRefine(refineStaffSchedule)

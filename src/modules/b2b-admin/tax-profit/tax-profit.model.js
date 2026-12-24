@@ -380,7 +380,7 @@ async function assertProductsBelongToTenant(client, tenantId, productIds) {
     client,
     tenantId,
     `
-      SELECT id
+      SELECT id, type
       FROM products
       WHERE tenant_id = $1
         AND id = ANY($2::uuid[])
@@ -392,6 +392,7 @@ async function assertProductsBelongToTenant(client, tenantId, productIds) {
     error.status = 404
     throw error
   }
+  return rows
 }
 
 export async function bulkSetProfitPercent(tenantId, productIds, profitPercent) {
@@ -425,7 +426,12 @@ export async function bulkSetTaxPercent(tenantId, productIds, taxPercent) {
   const rate = Number(taxPercent)
 
   return withTransaction(async (client) => {
-    await assertProductsBelongToTenant(client, tenantId, uniqueIds)
+    const products = await assertProductsBelongToTenant(client, tenantId, uniqueIds)
+    if (rate > 0 && products.some((product) => product.type === 'bundle')) {
+      const error = new Error('Tax cannot be applied to bundles. Deselect bundles and try again.')
+      error.status = 422
+      throw error
+    }
 
     // Clear existing tax links for selected products
     await tenantClientQuery(

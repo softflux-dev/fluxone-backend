@@ -659,8 +659,13 @@ async function resolveTenantTaxProfitDefaults(client, tenantId) {
   }
 }
 
-// as per company code policy — inventory create/update cannot set custom tax percentages;
-// only Admin default rate (Apply Default Tax) or explicit exempt (taxIds: []).
+function assertBundleTaxFree(payload) {
+  if (Number(payload.taxPercent) > 0 || payload.taxIds?.length) {
+    throw httpError(422, 'Tax cannot be applied to bundles. Use an offer instead.')
+  }
+}
+
+// Inventory can select the admin default rate or an explicit exemption.
 function assertImTaxPercentAllowed(taxPercent, defaultTax) {
   if (taxPercent === undefined || taxPercent === null) return
   const rate = Math.round(Number(taxPercent) * 100) / 100
@@ -1323,6 +1328,8 @@ export async function createVariantProduct(tenantId, payload) {
 
 export async function createProduct(tenantId, payload) {
   if (!payload.branchId) throw httpError(422, 'branchId is required to create a product')
+  const isBundle = payload.type === PRODUCT_TYPES.BUNDLE
+  if (isBundle) assertBundleTaxFree(payload)
 
   if (payload.type === PRODUCT_TYPES.VARIANT) {
     return createVariantProduct(tenantId, payload)
@@ -1368,7 +1375,6 @@ export async function createProduct(tenantId, payload) {
         assertSellingGtePurchase(purchasePrice, sellingPrice, payload.name || 'Product')
       }
 
-      const isBundle = payload.type === PRODUCT_TYPES.BUNDLE
       const openingQty = isBundle ? 0 : Math.max(0, Number(payload.quantity) || 0)
 
       const product = await insertProductRow(client, tenantId, {
@@ -1400,12 +1406,14 @@ export async function createProduct(tenantId, payload) {
         dailyPriceChange: Boolean(payload.dailyPriceChange),
       })
 
-      const resolvedTaxIds = await resolveTaxIdsForCreate(client, tenantId, {
-        taxIds: payload.taxIds,
-        taxPercent: payload.taxPercent,
-        defaultTax,
-      })
-      await attachTaxes(client, tenantId, product.id, resolvedTaxIds)
+      if (!isBundle) {
+        const resolvedTaxIds = await resolveTaxIdsForCreate(client, tenantId, {
+          taxIds: payload.taxIds,
+          taxPercent: payload.taxPercent,
+          defaultTax,
+        })
+        await attachTaxes(client, tenantId, product.id, resolvedTaxIds)
+      }
 
       if (isBundle) {
         const bundleItems = payload.bundleItems || []
@@ -1877,6 +1885,11 @@ export async function updateProduct(tenantId, id, payload, { branchId = null } =
       // as per company code policy — profit % changes only via Admin Tax & Profit bulk
       if ('profitPercent' in payload) {
         delete payload.profitPercent
+      }
+
+      if (existing.type === PRODUCT_TYPES.BUNDLE) {
+        assertBundleTaxFree(payload)
+        payload.taxIds = []
       }
 
       const { defaultTax } = await resolveTenantTaxProfitDefaults(client, tenantId)
