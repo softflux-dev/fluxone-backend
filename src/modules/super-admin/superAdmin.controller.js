@@ -278,10 +278,12 @@ export async function updateCompany(req, res) {
         `UPDATE tenants SET name=$2, industry=$3, country=$4, state=$5, city=$6, address=$7, description=$8, default_currency=$9, currency_locked=true WHERE id=$1`,
         [id, b.name.replace(/\s+/g, ' ').trim(), b.industry, b.country, b.state, b.city, b.address, b.description, b.currency],
       )
-      await run(
-        `UPDATE users SET full_name=$2, email=$3, phone=NULLIF($4,''), designation=NULLIF($5,''), image_url=COALESCE($6,image_url) WHERE id=$1`,
-        [before.admin.id, b.adminName, b.adminEmail, b.adminPhone, b.adminDesignation, adminImage],
+      const { rowCount } = await run(
+        `UPDATE users SET full_name=$2, email=$3, phone=NULLIF($4,''), designation=NULLIF($5,''), image_url=COALESCE($6,image_url)
+          WHERE id=$1 AND tenant_id=$7 AND role_id=$8`,
+        [before.admin.id, b.adminName, b.adminEmail, b.adminPhone, b.adminDesignation, adminImage, id, ROLE_IDS[ROLES.B2B_ADMIN]],
       )
+      if (rowCount !== 1) throw httpError(409, 'The Company Admin account could not be updated')
       const effect = emailChanged
         ? ' Company Admin signed out everywhere; old and new email addresses notified.'
         : adminChanged.length ? ' Company Admin notified by email.' : ''

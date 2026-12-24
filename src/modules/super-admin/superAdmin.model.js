@@ -78,7 +78,7 @@ const COMPANY_SELECT = `
          a.designation AS "adminDesignation", a.image_url AS "adminImage", a.password_set AS "passwordSet"
     FROM ${TENANTS} t
     LEFT JOIN LATERAL (
-      SELECT u.* FROM users u WHERE u.tenant_id = t.id AND u.role_id = 3 ORDER BY u.created_at LIMIT 1
+      SELECT u.* FROM users u WHERE u.tenant_id = t.id AND u.role_id = 3 ORDER BY u.created_at ASC, u.id ASC LIMIT 1
     ) a ON true`
 
 export function mapCompany(r) {
@@ -94,7 +94,7 @@ export function mapCompany(r) {
     city: company.city || '',
     address: company.address || '',
     admin: { id: adminId, ref: adminRef || null, name: adminName, email: adminEmail, phone: adminPhone || '', designation: adminDesignation || '', image: normalizeImageUrl(adminImage) },
-    passwordSet: passwordSet !== false,
+    passwordSet: Boolean(adminId) && passwordSet === true,
   }
 }
 
@@ -118,7 +118,7 @@ export async function listCompanies({ q, status, industry, country, from, to, li
 
   const [list, counts] = await Promise.all([
     query(`${COMPANY_SELECT} ${statusSql} ORDER BY t.created_at DESC LIMIT ${Number(limit)} OFFSET ${Number(offset)}`, status ? [...params, status] : params),
-    query(`SELECT t.status, count(*)::int AS n FROM ${TENANTS} t LEFT JOIN LATERAL (SELECT u.* FROM users u WHERE u.tenant_id = t.id AND u.role_id = 3 ORDER BY u.created_at LIMIT 1) a ON true ${base} GROUP BY t.status`, params),
+    query(`SELECT t.status, count(*)::int AS n FROM ${TENANTS} t LEFT JOIN LATERAL (SELECT u.* FROM users u WHERE u.tenant_id = t.id AND u.role_id = 3 ORDER BY u.created_at ASC, u.id ASC LIMIT 1) a ON true ${base} GROUP BY t.status`, params),
   ])
   const by = Object.fromEntries(counts.rows.map((c) => [c.status, c.n]))
   const stats = { active: by.active || 0, blocked: by.blocked || 0 }
