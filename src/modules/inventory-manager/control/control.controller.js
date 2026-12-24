@@ -117,6 +117,7 @@ export async function listStockOut(req, res) {
       movementTypes,
       branchId,
       posEventIdNotNull: ledgerKind === 'sale',
+      stockOutOnly: true,
     })
     return success(res, paginatedResult(result.items, result))
   } catch (err) {
@@ -371,6 +372,7 @@ export async function exportControl(req, res) {
         branchId,
         movementTypes,
         posEventIdNotNull: ledgerKind === 'sale',
+        stockOutOnly: true,
       }
       delete filters.movementType
     } else {

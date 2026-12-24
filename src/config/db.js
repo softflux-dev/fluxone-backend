@@ -103,6 +103,8 @@ export async function withTransaction(work) {
     console.error('Transaction error:', error)
     throw error
   } finally {
+    // A pooled client must never replay a previous transaction's stock notifications.
+    delete client.afterCommit
     // a dead connection must not go back into the pool
     if (!destroy) client.removeListener('error', onClientError)
     client.release(destroy)
