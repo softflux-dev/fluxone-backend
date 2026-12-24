@@ -6,6 +6,7 @@ import {
   categories,
   categoryDependencies,
   detail,
+  history,
   deleteInfo,
   exportItems,
   importItems,
@@ -34,6 +35,7 @@ import {
   listCatalogSchema,
   listOffersSchema,
   productIdParamsSchema,
+  productHistorySchema,
   scanItemSchema,
   updateCategorySchema,
   updateProductSchema,
@@ -108,6 +110,7 @@ router.post(
 router.post('/import', requirePermission('items:write'), validate(importItemsSchema), asyncHandler(importItems))
 router.post('/scan', requirePermission('items:read'), validate(scanItemSchema), asyncHandler(scan))
 router.get('/:id/delete-info', requirePermission('items:read'), validate(productIdParamsSchema), asyncHandler(deleteInfo))
+router.get('/:id/history', requirePermission('items:read'), validate(productHistorySchema), asyncHandler(history))
 router.get('/:id', requirePermission('items:read'), validate(productIdParamsSchema), asyncHandler(detail))
 router.get(
   '/:id/barcode',

@@ -17,7 +17,7 @@ import {
   resolveScopedBranchId,
   sanitizeStaffWritePayload,
 } from './staff.access.js'
-import { validateShiftAgainstBranchHours } from './schedule.validation.js'
+import { mergedScheduleSchema, validateShiftAgainstBranchHours } from './schedule.validation.js'
 import {
   generateTemporaryPassword,
   getBranchHours,
@@ -223,6 +223,9 @@ export async function patchStaff(req, res) {
           ? body.scheduleBreakEnd
           : existing.scheduleBreakEnd,
     }
+
+    const scheduleCheck = mergedScheduleSchema.safeParse(mergedSchedule)
+    if (!scheduleCheck.success) return fail(res, scheduleCheck.error.issues[0].message, 400)
 
     const hoursError = await rejectIfShiftOutsideBranchHours(
       res,

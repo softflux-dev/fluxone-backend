@@ -1,3 +1,4 @@
+import { normalizeImageUrl } from '../../../utils/uploadUrl.util.js'
 import { tenantClientQuery, tenantQuery, withTransaction } from '../../../config/db.js'
 import {
   MOVEMENT_TYPES,
@@ -334,6 +335,10 @@ async function replaceOrderCompaniesAndLines(client, tenantId, orderId, companie
   }
 }
 
+function normalizeCreator(employee) {
+  return employee ? { ...employee, imageUrl: normalizeImageUrl(employee.imageUrl) } : null
+}
+
 export async function listPurchaseOrders(
   tenantId,
   { q, supplierId, status, page = 1, limit = 8, branchId = null } = {},
@@ -355,6 +360,7 @@ export async function listPurchaseOrders(
         po.branch_id AS "branchId",
         po.created_by AS "createdBy",
         creator.full_name AS "createdByName",
+        employee_display_identity(po.tenant_id, creator.id) AS "createdByEmployee",
         po.approved_by AS "approvedBy",
         po.approved_at AS "approvedAt",
         po.rejected_by AS "rejectedBy",
@@ -423,7 +429,10 @@ export async function listPurchaseOrders(
   )
 
   const total = rows[0]?._total || 0
-  const items = rows.map(({ _total, ...item }) => item)
+  const items = rows.map(({ _total, ...item }) => ({
+    ...item,
+    createdByEmployee: normalizeCreator(item.createdByEmployee),
+  }))
   return { items, total, page: safePage, limit: safeLimit }
 }
 
@@ -442,6 +451,7 @@ export async function getPurchaseOrderById(tenantId, id, { branchId = null } = {
         po.supplier_id AS "supplierId",
         po.created_by AS "createdBy",
         creator.full_name AS "createdByName",
+        employee_display_identity(po.tenant_id, creator.id) AS "createdByEmployee",
         po.approved_by AS "approvedBy",
         approver.full_name AS "approvedByName",
         po.approved_at AS "approvedAt",
@@ -550,6 +560,7 @@ export async function getPurchaseOrderById(tenantId, id, { branchId = null } = {
 
   return {
     ...order,
+    createdByEmployee: normalizeCreator(order.createdByEmployee),
     companiesNumber: companies.length || (order.supplierId ? 1 : 0),
     itemsNumber: lines.length,
     hasRemainingQuantity,

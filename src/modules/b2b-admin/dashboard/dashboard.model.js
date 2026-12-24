@@ -1,3 +1,4 @@
+import { BRANCH_INVENTORY_SQL, inventoryCounts } from '../../dashboardStock.sql.js'
 import { reportingSales, reportStatuses, reportableLine, reportLineSign } from '../../../utils/salesReporting.sql.js'
 import { tenantQuery } from '../../../config/db.js'
 import { DEFAULT_CURRENCY, formatMoney, normalizeCurrency } from '../../../utils/currency.util.js'
@@ -419,66 +420,20 @@ async function buildInventoryStatus(tenantId, { branchIds, asOfDate, currency })
   const code = normalizeCurrency(currency || DEFAULT_CURRENCY)
   const { rows } = await tenantQuery(
     tenantId,
-    `
-      SELECT
-        b.id AS "branchId",
-        b.name AS "branchName",
-        count(p.id)::int AS "totalSkus",
-        count(p.id) FILTER (
-          WHERE COALESCE(bi.quantity, 0) > p.reorder_point
-        )::int AS "healthyStock",
-        count(p.id) FILTER (
-          WHERE COALESCE(bi.quantity, 0) > 0
-            AND COALESCE(bi.quantity, 0) <= p.reorder_point
-        )::int AS "lowStock",
-        count(p.id) FILTER (
-          WHERE COALESCE(bi.quantity, 0) > 0
-            AND COALESCE(bi.quantity, 0) <= GREATEST(p.reorder_point * 0.25, 1)
-            AND COALESCE(bi.quantity, 0) <= p.reorder_point
-        )::int AS "criticalStock",
-        count(p.id) FILTER (
-          WHERE COALESCE(bi.quantity, 0) <= 0
-        )::int AS "outOfStock",
-        COALESCE(sum(COALESCE(bi.quantity, 0)), 0)::float8 AS "totalUnits",
-        COALESCE(
-          sum(COALESCE(bi.quantity, 0) * COALESCE(p.purchase_price, 0)),
-          0
-        )::float8 AS valuation
-      FROM branches b
-      LEFT JOIN products p
-        ON p.tenant_id = b.tenant_id
-       AND p.status = 'active'
-       AND (p.branch_id IS NULL OR p.branch_id = b.id)
-      LEFT JOIN branch_inventory bi
-        ON bi.tenant_id = b.tenant_id
-       AND bi.branch_id = b.id
-       AND bi.product_id = p.id
-      WHERE b.tenant_id = $1
-        AND ($2::uuid[] IS NULL OR b.id = ANY($2::uuid[]))
-      GROUP BY b.id, b.name
-      ORDER BY b.name ASC
-    `,
+    BRANCH_INVENTORY_SQL,
     [branchIds],
   )
 
   const branchBreakdown = rows.map((r) => {
-    const totalSkus = r.totalSkus || 0
-    const healthy = r.healthyStock || 0
-    const low = r.lowStock || 0
-    // Avoid double-counting: critical is subset of low; chart uses critical+out as red stack
-    const critical = Math.min(r.criticalStock || 0, low)
-    const out = r.outOfStock || 0
+    const counts = inventoryCounts(r)
+    const { totalSkus, healthyStock: healthy } = counts
     const healthScore =
       totalSkus > 0 ? round1((healthy / totalSkus) * 100) : null
 
     return {
       branchId: r.branchId,
       branchName: r.branchName,
-      healthyStock: healthy,
-      lowStock: Math.max(low - critical, 0),
-      criticalStock: critical,
-      outOfStock: out,
-      totalSkus,
+      ...counts,
       totalUnits: num(r.totalUnits),
       valuation: num(r.valuation),
       valuationFormatted: formatRs(r.valuation, code),

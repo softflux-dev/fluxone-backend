@@ -6,6 +6,7 @@ export const dashboardQuerySchema = z.object({
   body: empty,
   params: empty,
   query: paginationQuery.extend({
+    allAlerts: z.enum(['0', '1']).optional(),
     from: z.coerce.date().optional(),
     to: z.coerce.date().optional(),
   }),

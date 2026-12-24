@@ -3,7 +3,7 @@ import path from 'path'
 import { fileURLToPath } from 'url'
 import bcrypt from 'bcryptjs'
 import { BCRYPT_COST } from '../../src/config/constants.js'
-import { pool, query } from '../../src/config/db.js'
+import { pool, withTransaction } from '../../src/config/db.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
@@ -15,7 +15,9 @@ async function seed() {
     .replaceAll('{{PASSWORD_HASH}}', passwordHash)
     .replaceAll('{{ADMIN123_HASH}}', admin123Hash)
 
-  await query(sql)
+  await withTransaction(async (client) => {
+    await client.query(sql)
+  })
   await pool.end()
 
   console.log('Seed complete.')

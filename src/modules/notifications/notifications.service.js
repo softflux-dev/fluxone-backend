@@ -1,12 +1,12 @@
 import {
   createNotificationsForUsers,
   listTenantAdminUserIds,
-  listBranchUserIds,
+  listBranchNotificationRecipients,
   listBranchManagerIdsForBranch,
   listInventoryManagerIdsForBranch,
   createNotification,
 } from './notifications.model.js'
-import { ROLES } from '../../config/constants.js'
+import { ROLE_IDS, ROLES } from '../../config/constants.js'
 
 // BM submitted personal leave → notify all tenant admins
 export async function notifyAdminsOfLeaveRequest(tenantId, leave, { managerName, branchName }) {
@@ -218,23 +218,35 @@ function formatRange(start, end) {
 }
 
 // BM created a holiday → notify all tenant admins
+function holidayAudience(holiday, assignedEmployees) {
+  if (holiday?.isAllEmployees !== false || !assignedEmployees.length) return ''
+
+  const names = assignedEmployees.map((employee) => employee.fullName?.trim()).filter(Boolean)
+  if (!names.length) return ` for ${assignedEmployees.length} specific ${assignedEmployees.length === 1 ? 'employee' : 'employees'}`
+
+  const shown = names.slice(0, 5)
+  const more = assignedEmployees.length - shown.length
+  return ` for specific employees: ${shown.join(', ')}${more ? ` and ${more} more` : ''}`
+}
+
 export async function notifyAdminsOfHoliday(
   tenantId,
   holiday,
-  { managerName, branchName } = {},
+  { managerName, branchName, assignedEmployees = [] } = {},
 ) {
   const adminIds = await listTenantAdminUserIds(tenantId)
   if (!adminIds.length) return []
 
   const name = holiday?.name || 'Holiday'
   const branch = branchName || 'a branch'
+  const audience = holidayAudience(holiday, assignedEmployees)
   const manager = managerName || 'Branch Manager'
   const dates = formatRange(holiday.startDate, holiday.endDate || holiday.startDate)
 
   return createNotificationsForUsers(tenantId, adminIds, {
     type: 'holiday_created',
     title: 'New Holiday Scheduled',
-    body: `Branch: ${branch}. Holiday: ${name}. Date(s): ${dates}. Created by: ${manager}.`,
+    body: `Branch: ${branch}. Holiday: ${name}${audience}. Date(s): ${dates}. Created by: ${manager}.`,
     linkPath: '/admin/notifications',
     entityType: 'holiday',
     entityId: holiday.id,
@@ -253,22 +265,22 @@ export async function notifyAdminsOfHoliday(
 export async function notifyBranchUsersOfHoliday(
   tenantId,
   holiday,
-  { managerName, branchName, excludeUserId } = {},
+  { managerName, branchName, excludeUserId, assignedEmployees = [] } = {},
 ) {
   const branchId = holiday?.branchId || null
   if (!branchId) return []
 
-  const recipientIds = await listBranchUserIds(tenantId, branchId, {
+  const recipients = await listBranchNotificationRecipients(tenantId, branchId, {
     excludeUserIds: excludeUserId ? [excludeUserId] : [],
   })
-  if (!recipientIds.length) return []
+  if (!recipients.length) return []
 
   const name = holiday?.name || 'Holiday'
   const branch = branchName || 'your branch'
   const manager = managerName || 'Branch Manager'
   const dates = formatRange(holiday.startDate, holiday.endDate || holiday.startDate)
 
-  return createNotificationsForUsers(tenantId, recipientIds, {
+  const payload = {
     type: 'holiday_created',
     title: 'Holiday Announced',
     body: `${name} at ${branch} on ${dates}. Created by ${manager}.`,
@@ -283,7 +295,22 @@ export async function notifyBranchUsersOfHoliday(
       startDate: holiday.startDate,
       endDate: holiday.endDate || holiday.startDate,
     },
+  }
+  const audience = holidayAudience(holiday, assignedEmployees)
+  if (!audience) return createNotificationsForUsers(tenantId, recipients.map(({ id }) => id), payload)
+
+  const inventoryManagerIds = []
+  const otherIds = []
+  for (const { id, roleId } of recipients) {
+    const group = roleId === ROLE_IDS[ROLES.INVENTORY_MANAGER] ? inventoryManagerIds : otherIds
+    group.push(id)
+  }
+  const named = await createNotificationsForUsers(tenantId, inventoryManagerIds, {
+    ...payload,
+    body: `${name}${audience}. ${branch}, ${dates}. Created by ${manager}.`,
   })
+  const generic = await createNotificationsForUsers(tenantId, otherIds, payload)
+  return [...named, ...generic]
 }
 
 // IM submitted order request → notify Branch Managers (Demand Requests)
@@ -497,13 +524,13 @@ export async function notifyBranchManagersOfCustomVariants(
     .join('; ')
 
   const title = 'New Custom Variant Added to Catalog'
-  const body = `${creator} added custom variant data on “${product}”. ${summary}. Review in Resources.`
+  const body = `${creator} added custom variant data on “${product}”. ${summary}.`
 
   return createNotificationsForUsers(tenantId, bmIds, {
     type: 'custom_variant_catalog',
     title,
     body,
-    linkPath: '/branch/resources',
+    linkPath: '/branch/logs',
     entityType: 'product',
     entityId: productId || null,
     meta: {

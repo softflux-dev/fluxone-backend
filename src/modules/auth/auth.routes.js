@@ -12,6 +12,8 @@ import {
   resetPassword,
 } from './auth.controller.js'
 
+import { setPassword, setPasswordInfo } from '../super-admin/superAdmin.controller.js'
+import { setPasswordSchema, setPasswordTokenSchema } from '../super-admin/superAdmin.validator.js'
 import { authMiddleware } from '../../middlewares/auth.middleware.js'
 import { asyncHandler } from '../../middlewares/error.middleware.js'
 import { upload } from '../../middlewares/upload.middleware.js'
@@ -46,6 +48,10 @@ router.post('/login', validate(loginSchema), asyncHandler(login))
 router.post('/forgot-password', forgotPasswordLimiter, validate(forgotPasswordSchema), forgotPassword)
 
 router.post('/verify-otp', resetPasswordLimiter, validate(verifyOtpSchema), verifyOtp)
+
+// Company Admin sets their first password from the emailed link (Super Admin invite).
+router.get('/set-password/:token', resetPasswordLimiter, validate(setPasswordTokenSchema), asyncHandler(setPasswordInfo))
+router.post('/set-password', resetPasswordLimiter, validate(setPasswordSchema), asyncHandler(setPassword))
 
 router.post('/reset-password', resetPasswordLimiter, validate(resetPasswordSchema), resetPassword)
 

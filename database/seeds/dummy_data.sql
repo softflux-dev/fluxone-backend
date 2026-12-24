@@ -33,3 +33,23 @@ INSERT INTO designations (tenant_id, name) VALUES
   ('33333333-3333-3333-3333-333333333333', 'Website Manager'),
   ('33333333-3333-3333-3333-333333333333', 'Branch Manager')
 ON CONFLICT (tenant_id, name) DO NOTHING;
+
+-- Keep this list aligned with the tenant slugs inserted above.
+DO $$
+DECLARE
+  missing_slug text;
+BEGIN
+  SELECT seeded.slug INTO missing_slug
+  FROM (VALUES ('softwareflux')) AS seeded(slug)
+  WHERE NOT EXISTS (
+    SELECT 1
+    FROM tenants t
+    JOIN users u ON u.tenant_id = t.id AND u.role_id = 3
+    WHERE t.slug = seeded.slug
+  );
+
+  IF FOUND THEN
+    RAISE EXCEPTION 'Seeded tenant % has no Company Admin', missing_slug;
+  END IF;
+END;
+$$;

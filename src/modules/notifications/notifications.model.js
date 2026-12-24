@@ -118,13 +118,13 @@ export async function listInventoryManagerIdsForBranch(tenantId, branchId) {
 }
 
 // Active users linked to a branch (users.branch_id or staff row); optional excludes
-export async function listBranchUserIds(tenantId, branchId, { excludeUserIds = [] } = {}) {
+export async function listBranchNotificationRecipients(tenantId, branchId, { excludeUserIds = [] } = {}) {
   if (!branchId) return []
   const exclude = (Array.isArray(excludeUserIds) ? excludeUserIds : []).filter(Boolean)
   const { rows } = await tenantQuery(
     tenantId,
     `
-      SELECT DISTINCT u.id
+      SELECT DISTINCT u.id, u.role_id AS "roleId"
       FROM users u
       WHERE u.tenant_id = $1
         AND u.is_active = true
@@ -147,7 +147,7 @@ export async function listBranchUserIds(tenantId, branchId, { excludeUserIds = [
     `,
     [ROLE_IDS[ROLES.B2B_ADMIN], branchId, exclude],
   )
-  return rows.map((r) => r.id)
+  return rows
 }
 
 export async function listNotifications(

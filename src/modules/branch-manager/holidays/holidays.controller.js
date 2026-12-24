@@ -211,7 +211,11 @@ export async function addHoliday(req, res) {
         [branchId, req.user.id],
       )
       const ctx = ctxRows[0] || {}
+      const assignedEmployees = !schedule.isAllEmployees && scopedEmployeeIds.length
+        ? (await getHolidayScheduleById(req.tenantId, schedule.id, { branchId }))?.assignedEmployees || []
+        : []
       const notifyCtx = {
+        assignedEmployees,
         managerName: ctx.managerName || req.user?.name || req.user?.fullName || 'Branch Manager',
         branchName: ctx.branchName || null,
       }

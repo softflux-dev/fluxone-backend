@@ -17,6 +17,7 @@ import {
   updateCategory,
   updateProduct,
 } from './product.model.js'
+import { readProductHistory } from './product.history.js'
 import { buildProductExportRows, importCatalogRows } from './product.import-export.js'
 import { resolveInventoryCreateScope, resolveInventoryScope } from '../shared.access.js'
 import { PRODUCT_TYPES } from '../../../config/constants.js'
@@ -187,6 +188,18 @@ export async function scan(req, res) {
     const item = await findProductByBarcode(tenantId, req.validated.body.barcode, { branchId })
     if (!item) return fail(res, 'No item found for this barcode', 404)
     return success(res, item)
+  } catch (err) {
+    return failFromError(res, err)
+  }
+}
+
+export async function history(req, res) {
+  try {
+    const { tenantId, branchId } = resolveInventoryScope(req)
+    const id = req.validated.params.id
+    const product = await getProductById(tenantId, id, { branchId })
+    if (!product) return fail(res, 'Item not found', 404)
+    return success(res, await readProductHistory(tenantId, id, branchId, req.validated.query))
   } catch (err) {
     return failFromError(res, err)
   }
