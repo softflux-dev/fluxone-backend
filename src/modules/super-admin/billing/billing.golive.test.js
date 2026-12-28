@@ -103,3 +103,29 @@ test('a next-cycle change is in force only from its date, once its invoice is pa
   const state = await overLimitState(t)
   assert.ok(state.keys.some((k) => k.key === 'maxBranches'), 'the window starts when the new plan is paid')
 })
+
+test('a custom plan assigned on creation is in force once its first invoice is paid', async () => {
+  const t = await company()
+  await s.createCustomTier(t, { name: 'Now Paid', price: 100, billingCycle: 'monthly', limits: limits(3), assignNow: true }, ACTOR)
+  assert.equal(await liveName(t), null, 'nothing is in force before payment')
+  await payActivation(t)
+  assert.equal(await liveName(t), 'Now Paid')
+  assert.equal(await liveBranches(t), 3)
+})
+
+test('a free custom plan assigned on creation is in force at once', async () => {
+  const t = await company()
+  await s.createCustomTier(t, { name: 'Now Free', price: 0, limits: limits(2), assignNow: true }, ACTOR)
+  assert.equal(await liveName(t), 'Now Free')
+})
+
+test('an enterprise license replaces the old limits once its invoice is paid', async () => {
+  const t = await company()
+  await s.assignPlan(t, await tierId(t, 'Before Ent', 100, 1), ACTOR, { immediate: true })
+  await payActivation(t)
+  await s.createEnterpriseLicense(t, { fee: 500, licenseName: 'Ent License', productName: 'White Label' }, ACTOR)
+  assert.equal(await liveName(t), 'Before Ent', 'old plan still in force before payment')
+  await payActivation(t)
+  assert.equal(await liveName(t), 'Ent License')
+  assert.deepEqual((await activeLimits(t)).limits.maxBranches, { unlimited: true })
+})

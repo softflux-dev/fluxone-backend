@@ -482,8 +482,10 @@ async function assignInTx(client, tenantId, tier, actor) {
     await client.query(`UPDATE billing_invoices SET status = 'cancelled', reason = 'Plan changed' WHERE subscription_id = $1 AND status = 'upcoming'`, [current.id])
   }
   const today = isoDate(new Date())
-  const sub = await activate(client, tenantId, tier, new Date().toISOString(), 'active', actor)
-  await startInvoices(client, { ...sub, tenantId }, tier, today, actor)
+  const now = new Date().toISOString()
+  const sub = await activate(client, tenantId, tier, now, 'active', actor)
+  const invoiceId = await startInvoices(client, { ...sub, tenantId }, tier, today, actor)
+  await markLiveOrPending(client, { ...sub, tenantId }, invoiceId, now)
   await queueNotice(client, { tenantId, key: `plan:${sub.id}`, template: 'plan_changed', vars: { plan: tier.name, effectiveOn: today } })
   await audit(client, actor, 'Custom plan assigned', 'company', tenantId, tier.name, current ? { tier: current.tierName } : null, { tier: tier.name })
 }
@@ -522,7 +524,8 @@ async function createEnterpriseLicenseTx(tenantId, input, actor) {
       await client.query(`UPDATE billing_invoices SET status = 'cancelled', reason = 'Plan changed' WHERE subscription_id = $1 AND status = 'upcoming'`, [current.id])
     }
     const sub = await activate(client, tenantId, tier, issuedAt.toISOString(), 'active', actor)
-    await startInvoices(client, { ...sub, tenantId }, tier, isoDate(issuedAt), actor)
+    const invoiceId = await startInvoices(client, { ...sub, tenantId }, tier, isoDate(issuedAt), actor)
+    await markLiveOrPending(client, { ...sub, tenantId }, invoiceId, issuedAt.toISOString())
     await queueNotice(client, { tenantId, key: `plan:${sub.id}`, template: 'plan_changed', vars: { plan: tier.name, effectiveOn: isoDate(issuedAt) } })
     await audit(client, actor, 'Enterprise license created', 'tier', tier.id, `${licenseName} (${company.name})`, null, { price: fee, provisioning })
     return tier
