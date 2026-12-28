@@ -11,6 +11,7 @@ import {
   buildAdminDetailsUpdatedEmail, buildChangeRejectedEmail, buildCompanyAccessEmail, buildNewChangeRequestEmail,
 } from './templates/superAdmin.email.js'
 import { buildPasswordResetOtpEmail } from './templates/password-reset-otp.email.js'
+import { buildAccountCreationOtpEmail } from './templates/account-creation-otp.email.js'
 import {
   buildPurchaseOrderInvoiceEmail,
   buildPurchaseOrderInvoiceSentBmEmail,
@@ -192,4 +193,9 @@ export async function sendCompanyAccessEmail(payload) {
 export async function sendNewChangeRequestEmail({ toEmails, ...rest }) {
   const { subject, text, html } = buildNewChangeRequestEmail(rest)
   return Promise.all(toEmails.map((to) => sendMail({ to, subject, text, html })))
+}
+
+export function sendAccountCreationOtpEmail({ email, otp }) {
+  const { subject, text, html } = buildAccountCreationOtpEmail({ otp })
+  return sendMail({ to: email, subject, text, html })
 }

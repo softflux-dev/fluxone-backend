@@ -1,3 +1,4 @@
+import { accountVerificationEndpoint } from '../accountEmailVerification.routes.js'
 import { Router } from 'express'
 import { asyncHandler } from '../../middlewares/error.middleware.js'
 import { validate } from '../../middlewares/validate.middleware.js'
@@ -36,6 +37,7 @@ router.post('/requests/:id/reject', validate(v.rejectRequestSchema), h(c2.reject
 router.get('/events', c2.events)
 
 router.get('/dashboard', h(c.dashboard))
+accountVerificationEndpoint(router, 'company')
 router.get('/companies', validate(v.listCompaniesSchema), h(c.listCompanies))
 router.post('/companies', validate(v.createCompanySchema, { errorStatus: 400 }), h(c.createCompany))
 router.get('/companies/:id', validate(v.companyLookupSchema), h(c.companyDetail))

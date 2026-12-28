@@ -1,3 +1,4 @@
+import { accountEmailBinding } from '../../accountEmailVerification.routes.js'
 import bcrypt from 'bcryptjs'
 import { z } from 'zod'
 import {
@@ -133,6 +134,7 @@ export async function createStaff(req, res) {
     const passwordHash = await bcrypt.hash(temporaryPassword || body.password, BCRYPT_COST)
     const created = await createStaffUser(req.tenantId, {
       ...body,
+      emailVerification: accountEmailBinding(req, 'staff', body),
       role: body.role,
       roleId: ROLE_IDS[body.role],
       passwordHash,

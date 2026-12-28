@@ -1,3 +1,5 @@
+import { consumeAccountEmailVerification } from '../../services/accountEmailVerification.js'
+import { accountEmailBinding } from '../accountEmailVerification.routes.js'
 import bcrypt from 'bcryptjs'
 import crypto from 'node:crypto'
 import { withTransaction } from '../../config/db.js'
@@ -199,6 +201,8 @@ export async function createCompany(req, res) {
   try {
     let token
     const company = await withTransaction(async (client) => {
+      await consumeAccountEmailVerification(client, req.validated.body.emailVerificationId,
+        accountEmailBinding(req, 'company', req.validated.body))
       const run = (sql, params) => client.query(sql, params)
       // One writer at a time so two simultaneous requests cannot both pass the duplicate check.
       await run(`SELECT pg_advisory_xact_lock(hashtext('super-admin:company-identity'))`)
@@ -226,6 +230,7 @@ export async function createCompany(req, res) {
     return success(res, company, 201)
   } catch (err) {
     if (err?.apiCode === 'COMPANY_NAME_EXISTS') return fail(res, err.message, err.status, { code: err.apiCode })
+    if (err.code === 'ACCOUNT_EMAIL_VERIFICATION') return fail(res, err.message, err.status, { code: err.code })
     return failFromError(res, err, 'Could not create the company')
   }
 }

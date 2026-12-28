@@ -102,6 +102,7 @@ export const createStaffSchema = z
       email: z.string().min(3).max(190),
       // Optional for Inventory Manager — the server generates one and emails it
       password: z.string().min(8).optional(),
+      emailVerificationId: z.uuid().optional(),
       contactEmail: optionalContactEmail,
       role: staffRoleEnum,
       designationId: optionalUuid,

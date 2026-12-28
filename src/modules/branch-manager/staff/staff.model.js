@@ -1,3 +1,4 @@
+import { consumeAccountEmailVerification } from '../../../services/accountEmailVerification.js'
 import { tenantClientQuery, tenantQuery, withTransaction } from '../../../config/db.js'
 import { ROLE_IDS, ROLES, STAFF_STATUS } from '../../../config/constants.js'
 import {
@@ -190,9 +191,9 @@ async function assertStaffDaysWithinBranch(
   tenantId,
   branchId,
   workingDays,
-  { requireDays = true } = {},
+  { requireDays = true, client = null } = {},
 ) {
-  const hours = await getBranchHours(tenantId, branchId)
+  const hours = await getBranchHours(tenantId, branchId, client)
   if (hours === null) throw httpError(404, 'Branch not found')
   const days = normalizeWorkingDays(workingDays)
   if (!days.length) {
@@ -495,6 +496,7 @@ export async function createStaffUser(tenantId, payload) {
 
   try {
     return await withTransaction(async (client) => {
+      await consumeAccountEmailVerification(client, payload.emailVerificationId, payload.emailVerification, payload.email)
       await assertIdentityAvailable((sql, params) => client.query(sql, params), {
         loginId: payload.email,
         contactEmail: payload.contactEmail,
@@ -507,7 +509,7 @@ export async function createStaffUser(tenantId, payload) {
       }
 
       const workingDays = normalizeWorkingDays(payload.workingDays)
-      await assertStaffDaysWithinBranch(tenantId, payload.branchId, workingDays)
+      await assertStaffDaysWithinBranch(tenantId, payload.branchId, workingDays, { client })
 
       const assignments = resolveHardwareAssignments(payload)
       await validateHardwareAssignments(client, tenantId, assignments, {

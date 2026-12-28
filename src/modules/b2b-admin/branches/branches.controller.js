@@ -1,3 +1,4 @@
+import { accountEmailBinding } from '../../accountEmailVerification.routes.js'
 import bcrypt from 'bcryptjs'
 import {
   createBranchWithManager,
@@ -94,6 +95,8 @@ export async function createBranch(req, res) {
   try {
     const managerProfileImage = resolveUploadUrl(uploadedFile(req, 'profile_image'), req)
     created = await createBranchWithManager(req.tenantId, {
+      emailVerificationId: body.emailVerificationId,
+      emailVerification: accountEmailBinding(req, 'branch', body),
       name: body.name,
       location: body.location,
       image: resolveUploadUrl(uploadedFile(req, 'image'), req) || undefined,

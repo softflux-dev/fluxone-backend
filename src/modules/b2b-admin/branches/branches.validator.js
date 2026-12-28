@@ -228,6 +228,7 @@ export const createBranchSchema = z
       // Nested manager, or flat manager* fields accepted in controller normalize.
       manager: managerCreateSchema.optional(),
       managerName: optionalString,
+      emailVerificationId: z.uuid().optional(),
       managerEmail: optionalString,
       managerContact: optionalPhone,
       managerOtherContact: optionalPhone,

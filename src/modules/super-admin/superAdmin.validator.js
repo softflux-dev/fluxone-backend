@@ -94,6 +94,7 @@ const createCompanyBody = z.object({
     .refine((value) => letters(value) > 0, 'Must include letters.')
     .refine((value) => letters(value) >= 2, 'Full name must include at least 2 letters.')
     .regex(/^[A-Za-z '\-.]*$/, 'Use only letters, spaces, hyphens, apostrophes, and periods.'),
+  emailVerificationId: z.uuid().optional(),
   adminEmail: english(190, 'Email').pipe(z.email('Enter a valid email address.')),
   adminPhone: companyPhone,
   adminDesignation: english(80, 'Designation').default(''),
