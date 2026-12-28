@@ -1,0 +1,194 @@
+// Billing flow tests against the real database (decisions D22 to D28, D31 to D36, D39 to D42).
+// Run: node --test src/modules/super-admin/billing/billing.flows.test.js
+// Creates test companies named "TEST Billing ..." and removes them at the end. Standard test tiers are deactivated.
+import { test, after } from 'node:test'
+import assert from 'node:assert/strict'
+import { query, pool } from '../../../config/db.js'
+import * as s from './billing.service.js'
+import { overKeys } from './billing.usage.js'
+
+const stamp = `${Date.now().toString(36)}`
+const ACTOR = 'Automated test'
+const LIMITS = Object.fromEntries(s.LIMIT_KEYS.map((k) => [k, 10]))
+const dayOffset = (n) => new Date(Date.now() + n * 86400000).toISOString().slice(0, 10)
+const createdTenants = []
+const createdStandard = []
+
+async function newCompany(label) {
+  const slug = `test-billing-${stamp}-${createdTenants.length}`
+  const { rows } = await query(`INSERT INTO tenants (name, slug) VALUES ($1, $2) RETURNING id`, [`TEST Billing ${label}`, slug])
+  createdTenants.push(rows[0].id)
+  return rows[0].id
+}
+
+async function customTier(tenantId, name, price) {
+  await s.createCustomTier(tenantId, { name, price, billingCycle: 'monthly', limits: LIMITS }, ACTOR)
+  const { rows } = await query(`SELECT id FROM billing_tiers WHERE tenant_id = $1 AND name = $2`, [tenantId, name])
+  return rows[0].id
+}
+
+async function activeSub(tenantId) {
+  const { rows } = await query(
+    `SELECT id, tier_id AS "tierId", status, starts_at AS "startsAt", credit::float8 AS credit, adjusts_period AS adjusts
+     FROM billing_subscriptions WHERE tenant_id = $1 AND status = 'active'`, [tenantId])
+  return rows[0] || null
+}
+
+async function scheduledSub(tenantId) {
+  const { rows } = await query(
+    `SELECT id, tier_id AS "tierId", starts_at AS "startsAt", adjusts_period AS adjusts
+     FROM billing_subscriptions WHERE tenant_id = $1 AND status = 'scheduled'`, [tenantId])
+  return rows[0] || null
+}
+
+async function invoices(tenantId) {
+  const { rows } = await query(
+    `SELECT id, status, price::float8 AS amount, issue_date::text AS "issueDate", paid_at AS "paidAt", items::text AS items, reason
+     FROM billing_invoices WHERE tenant_id = $1 ORDER BY created_at`, [tenantId])
+  return rows
+}
+
+const adjustments = async (tenantId) => (await invoices(tenantId)).filter((i) => i.items.includes('Plan change adjustment'))
+
+// Moves a scheduled subscription's start and the upcoming invoice's issue date into the past, then runs the job.
+async function fastForwardSchedule(tenantId) {
+  const sch = await scheduledSub(tenantId)
+  await query(`UPDATE billing_subscriptions SET starts_at = now() - interval '1 hour' WHERE id = $1`, [sch.id])
+  await s.settleBilling()
+}
+
+async function fastForwardUpcoming(tenantId) {
+  const sub = await activeSub(tenantId)
+  await query(`UPDATE billing_invoices SET issue_date = (now() - interval '1 day')::date WHERE subscription_id = $1 AND status = 'upcoming'`, [sub.id])
+  await s.settleBilling()
+}
+
+test('upgrade immediately: the difference is invoiced now and the new plan is active (D40)', async () => {
+  const t = await newCompany('upgrade now')
+  const a = await customTier(t, 'TEST A 100', 100)
+  const b = await customTier(t, 'TEST B 250', 250)
+  await s.assignPlan(t, a, ACTOR)
+  await s.assignPlan(t, b, ACTOR, { immediate: true })
+  const sub = await activeSub(t)
+  assert.equal(sub.tierId, b)
+  const adj = await adjustments(t)
+  assert.equal(adj.length, 1)
+  assert.equal(adj[0].amount, 150)
+  assert.equal(adj[0].status, 'unpaid')
+  assert.equal(adj[0].issueDate, dayOffset(0))
+  assert.equal(sub.credit, 0)
+  const up = (await invoices(t)).filter((i) => i.status === 'upcoming')
+  assert.equal(up.length, 1, 'new plan has one upcoming invoice')
+  assert.ok(up[0].items.includes('TEST B 250'))
+})
+
+test('downgrade immediately: nothing is charged, the difference becomes credit, and the next invoice uses it (D41)', async () => {
+  const t = await newCompany('downgrade now')
+  const a = await customTier(t, 'TEST A 100', 100)
+  const b = await customTier(t, 'TEST B 250', 250)
+  await s.assignPlan(t, b, ACTOR)
+  const before = (await adjustments(t)).length
+  await s.assignPlan(t, a, ACTOR, { immediate: true })
+  assert.equal((await adjustments(t)).length, before, 'no charge when downgrading')
+  assert.equal((await activeSub(t)).credit, 150)
+  await fastForwardUpcoming(t)
+  const issued = (await invoices(t)).find((i) => i.items.includes('TEST A 100') && i.status === 'unpaid' && i.issueDate <= dayOffset(0))
+  assert.ok(issued, 'next invoice issued')
+  assert.equal(issued.amount, 0, 'credit covers the whole 100 price')
+  assert.ok(issued.items.includes('Credit from plan change'))
+  assert.equal((await activeSub(t)).credit, 50, 'remaining 50 carries to the following invoice')
+})
+
+test('next billing cycle: no charge or credit now; the new price starts at the next billing date (D22)', async () => {
+  const t = await newCompany('next cycle')
+  const a = await customTier(t, 'TEST A 100', 100)
+  const b = await customTier(t, 'TEST B 250', 250)
+  await s.assignPlan(t, a, ACTOR)
+  const result = await s.assignPlan(t, b, ACTOR)
+  assert.ok(result.scheduledFor, 'change is scheduled')
+  assert.equal((await adjustments(t)).length, 0)
+  assert.equal((await activeSub(t)).tierId, a, 'old plan still active until the date')
+  await fastForwardSchedule(t)
+  assert.equal((await activeSub(t)).tierId, b)
+  assert.equal((await adjustments(t)).length, 0, 'no adjustment for a next-cycle change')
+  const fresh = (await invoices(t)).find((i) => i.items.includes('TEST B 250') && i.status === 'unpaid')
+  assert.ok(fresh, 'the new plan issues its own full invoice')
+  assert.equal(fresh.amount, 250)
+})
+
+test('chosen date and time: the change applies at that time with the adjustment (D23)', async () => {
+  const t = await newCompany('chosen time')
+  const a = await customTier(t, 'TEST A 100', 100)
+  const b = await customTier(t, 'TEST B 250', 250)
+  await s.assignPlan(t, a, ACTOR)
+  await s.assignPlan(t, b, ACTOR, { startsAt: new Date(Date.now() + 2 * 86400000).toISOString() })
+  const sch = await scheduledSub(t)
+  assert.ok(sch && sch.adjusts, 'scheduled with the adjustment rule')
+  assert.equal((await adjustments(t)).length, 0, 'nothing charged before the chosen time')
+  await fastForwardSchedule(t)
+  assert.equal((await activeSub(t)).tierId, b)
+  const adj = await adjustments(t)
+  assert.equal(adj.length, 1)
+  assert.equal(adj[0].amount, 150)
+})
+
+test('chosen date in the past is rejected (D34)', async () => {
+  const t = await newCompany('past date')
+  const a = await customTier(t, 'TEST A 100', 100)
+  const b = await customTier(t, 'TEST B 250', 250)
+  await s.assignPlan(t, a, ACTOR)
+  await assert.rejects(
+    s.assignPlan(t, b, ACTOR, { startsAt: new Date(Date.now() - 3600000).toISOString() }),
+    (e) => e.status === 422,
+  )
+})
+
+test('chosen date after the next billing date is rejected (D34)', async () => {
+  const t = await newCompany('too late')
+  const a = await customTier(t, 'TEST A 100', 100)
+  const b = await customTier(t, 'TEST B 250', 250)
+  await s.assignPlan(t, a, ACTOR)
+  await assert.rejects(
+    s.assignPlan(t, b, ACTOR, { startsAt: new Date(Date.now() + 120 * 86400000).toISOString() }),
+    (e) => e.status === 422,
+  )
+})
+
+test('free plan: the first invoice is Paid PKR 0 and no unpaid invoice is created (D32)', async () => {
+  const t = await newCompany('free plan')
+  const free = await s.createTier({ name: `TEST Free ${stamp}`, price: 0, limits: LIMITS }, ACTOR)
+  createdStandard.push(free.id)
+  await s.assignPlan(t, free.id, ACTOR)
+  const inv = await invoices(t)
+  assert.equal(inv.length, 1)
+  assert.equal(inv[0].status, 'paid')
+  assert.equal(inv[0].amount, 0)
+  assert.ok(inv[0].paidAt)
+})
+
+test('cancel a scheduled change: the current plan continues and its upcoming invoice is restored (D35)', async () => {
+  const t = await newCompany('cancel scheduled')
+  const a = await customTier(t, 'TEST A 100', 100)
+  const b = await customTier(t, 'TEST B 250', 250)
+  await s.assignPlan(t, a, ACTOR)
+  await s.assignPlan(t, b, ACTOR)
+  assert.ok(await scheduledSub(t))
+  await s.cancelScheduled(t, ACTOR)
+  assert.equal(await scheduledSub(t), null)
+  assert.equal((await activeSub(t)).tierId, a)
+  const up = (await invoices(t)).filter((i) => i.status === 'upcoming')
+  assert.equal(up.length, 1, 'upcoming invoice of the current plan is back')
+  await assert.rejects(s.cancelScheduled(t, ACTOR), (e) => e.status === 409)
+})
+
+test('over-limit detection: only keys above their numeric limit count (D27 to D28 helper)', () => {
+  const plan = { limits: { maxBranches: { value: 2 }, maxCashiers: { unlimited: true }, maxProducts: { value: 5 } } }
+  assert.deepEqual(overKeys(plan, { maxBranches: 3, maxCashiers: 99, maxProducts: 5 }), ['maxBranches'])
+  assert.deepEqual(overKeys(plan, { maxBranches: 2, maxCashiers: 0, maxProducts: 0 }), [])
+})
+
+after(async () => {
+  if (createdTenants.length) await query(`DELETE FROM tenants WHERE id = ANY($1::uuid[])`, [createdTenants])
+  if (createdStandard.length) await query(`UPDATE billing_tiers SET status = 'inactive' WHERE id = ANY($1::uuid[])`, [createdStandard])
+  await pool.end()
+})

@@ -7,6 +7,11 @@ import express from 'express'
 import { errorMiddleware } from '../src/middlewares/error.middleware.js'
 
 const noDatabase = async () => { throw new Error('Unexpected SQL in database-free fixture') }
+// Plan limits are read before the proof is checked; these companies have no plan, so no limit applies.
+const noPlan = async (sql) => {
+  assert.match(sql, /FROM billing_subscriptions/)
+  return { rows: [] }
+}
 const rejectedConsume = async (sql) => {
   assert.match(sql, /SET consumed_at=now\(\)/)
   return { rowCount: 0 }
@@ -15,7 +20,7 @@ mock.module('../src/config/db.js', {
   namedExports: {
     pool: { query: noDatabase },
     testConnection: noDatabase,
-    query: noDatabase, tenantClientQuery: noDatabase,
+    query: noPlan, tenantClientQuery: noDatabase,
     requireTenantId: (id) => id,
     tenantQuery: async (_tenantId, sql) => {
       assert.match(sql, /FROM branches/)
