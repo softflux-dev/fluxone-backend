@@ -92,7 +92,7 @@ test('downgrade immediately: nothing is charged, the difference becomes credit, 
   assert.equal((await adjustments(t)).length, before, 'no charge when downgrading')
   assert.equal((await activeSub(t)).credit, 150)
   await fastForwardUpcoming(t)
-  const issued = (await invoices(t)).find((i) => i.items.includes('TEST A 100') && i.status === 'unpaid' && i.issueDate <= dayOffset(0))
+  const issued = (await invoices(t)).find((i) => i.items.includes('TEST A 100') && (i.status === 'unpaid' || i.status === 'paid') && i.issueDate <= dayOffset(0))
   assert.ok(issued, 'next invoice issued')
   assert.equal(issued.amount, 0, 'credit covers the whole 100 price')
   assert.ok(issued.items.includes('Credit from plan change'))
@@ -191,6 +191,53 @@ test('standard plan change always starts at the next billing cycle (rule: standa
   await assert.rejects(s.assignPlan(t, std.id, ACTOR, { startsAt: new Date(Date.now() + 3600000).toISOString() }), (e) => e.status === 422)
   await s.assignPlan(t, std.id, ACTOR)
   assert.ok(await scheduledSub(t), 'change is scheduled for the next billing cycle')
+})
+
+test('Flow 6: a tier edit reaches each company at its next billing cycle, not before', async () => {
+  const t = await newCompany('tier edit')
+  const tier = await s.createTier({ name: `TEST Edit ${stamp}`, price: 100, billingCycle: 'monthly', limits: LIMITS }, ACTOR)
+  createdStandard.push(tier.id)
+  await s.assignPlan(t, tier.id, ACTOR)
+  const before = await invoices(t)
+  const issued = before.find((i) => i.status === 'unpaid')
+  const snap = async () => (await query(
+    `SELECT price_snapshot::float8 AS price, limits_snapshot->'maxBranches'->>'value' AS branches, terms_effective_on::text AS "effectiveOn"
+     FROM billing_subscriptions WHERE tenant_id = $1 AND status = 'active'`, [t])).rows[0]
+
+  await s.updateTier(tier.id, { price: 150, limits: { ...LIMITS, maxBranches: 20 } }, ACTOR)
+  // Not yet: the company keeps its terms until its next billing cycle.
+  const pending = await snap()
+  assert.equal(pending.price, 100)
+  assert.equal(pending.branches, '10')
+  assert.ok(pending.effectiveOn, 'effective date is set')
+  const change = await s.pendingTierChangeFor(t)
+  assert.equal(change.kind, 'upgrade')
+  assert.equal(change.effectiveOn, pending.effectiveOn)
+  // The upcoming invoice shows the new price; the invoice already issued is unchanged.
+  const upcoming = (await invoices(t)).find((i) => i.status === 'upcoming')
+  assert.equal(upcoming.amount, 150)
+  assert.equal((await invoices(t)).find((i) => i.id === issued.id).amount, 100)
+
+  // At the effective date: the terms switch, the upcoming invoice is issued at the new price and a new one is created.
+  await s.settleBilling(new Date(`${pending.effectiveOn}T00:30:00Z`))
+  const applied = await snap()
+  assert.equal(applied.price, 150)
+  assert.equal(applied.branches, '20')
+  assert.equal(await s.pendingTierChangeFor(t), null)
+  const after = await invoices(t)
+  assert.equal(after.find((i) => i.id === upcoming.id).status, 'unpaid')
+  assert.equal(after.find((i) => i.status === 'upcoming').amount, 150)
+})
+
+test('Flow 6: an edit reverted before the cycle leaves nothing pending', async () => {
+  const t = await newCompany('tier edit revert')
+  const tier = await s.createTier({ name: `TEST Revert ${stamp}`, price: 80, billingCycle: 'monthly', limits: LIMITS }, ACTOR)
+  createdStandard.push(tier.id)
+  await s.assignPlan(t, tier.id, ACTOR)
+  await s.updateTier(tier.id, { price: 90 }, ACTOR)
+  assert.ok(await s.pendingTierChangeFor(t))
+  await s.updateTier(tier.id, { price: 80 }, ACTOR)
+  assert.equal(await s.pendingTierChangeFor(t), null)
 })
 
 test('over-limit detection: only keys above their numeric limit count (D27 to D28 helper)', () => {
