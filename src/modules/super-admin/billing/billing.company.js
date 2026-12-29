@@ -1,7 +1,7 @@
 // Company Admin view of billing (spec 7). Read-only. Every query is scoped to the caller's tenant.
 import { query } from '../../../config/db.js'
 import { activeLimits, usageFor, limitView, USAGE_LABELS, overLimitState } from './billing.usage.js'
-import { settleBilling } from './billing.service.js'
+import { settleBilling, pendingTierChangeFor } from './billing.service.js'
 
 const PLAN_KIND_LABEL = { standard: 'Standard', custom: 'Custom', enterprise: 'Enterprise License' }
 
@@ -13,7 +13,8 @@ export async function companyOverview(tenantId) {
     `SELECT currency, support_email AS "supportEmail", support_phone AS "supportPhone" FROM billing_settings WHERE id = 1`,
   )
   const { rows: [current] } = await query(
-    `SELECT s.starts_at AS "startedAt", s.tier_kind AS "kind", t.name, t.price::float8 AS price, t.billing_cycle AS "billingCycle", t.limits,
+    `SELECT s.starts_at AS "startedAt", s.tier_kind AS "kind", t.name, s.price_snapshot::float8 AS price,
+            s.billing_cycle_snapshot AS "billingCycle", s.limits_snapshot AS limits,
             (s.activation_invoice_id IS NOT NULL) AS "pendingPayment"
      FROM billing_subscriptions s JOIN billing_tiers t ON t.id = s.tier_id
      WHERE s.tenant_id = $1 AND s.status = 'active'`,
@@ -45,6 +46,18 @@ export async function companyOverview(tenantId) {
   const over = await overLimitState(tenantId)
   if (over.blocked) banners.push({ tone: 'red', text: 'Your company is over its plan limit for more than 48 hours. New items are blocked until you are back within limits.' })
   else if (over.keys.length) banners.push({ tone: 'amber', text: `Your company is over its plan limit (${over.keys.map((k) => k.label).join(', ')}). Remove items within ${over.hoursLeft} hours to avoid a block.` })
+  // Flow 6: advance notice of a tier edit that takes effect at the next billing cycle.
+  const pending = await pendingTierChangeFor(tenantId)
+  if (pending) {
+    const date = pending.effectiveOn
+    const over = pending.limitsDown ? ' Your usage is above some of the new limits: you will have 48 hours from that date to bring it within them.' : ''
+    banners.push({
+      tone: 'amber',
+      text: pending.kind === 'upgrade'
+        ? `Good news! Your ${pending.plan} plan now includes more from ${date}. ${pending.lines}`
+        : `Your ${pending.plan} plan changes on ${date}. ${pending.lines}${over}`,
+    })
+  }
   if (open.overdue > 0) banners.push({ tone: 'red', text: 'You have an overdue invoice.' })
   if (open.dueSoon > 0) banners.push({ tone: 'amber', text: `Invoice due in ${daysUntil(open.nextDue)} days.` })
   for (const row of usageRows) {

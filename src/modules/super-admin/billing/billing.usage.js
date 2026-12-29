@@ -17,7 +17,7 @@ const ROLE_KEY = { branch_manager: 'maxBranchManagers', inventory_manager: 'maxI
 export async function activeLimits(tenantId, db = query) {
   // The plan in force is the latest one that has gone live (see billing_subscriptions.live_at).
   const { rows } = await db(
-    `SELECT t.id AS "tierId", t.name AS "plan", t.limits FROM billing_subscriptions s
+    `SELECT t.id AS "tierId", t.name AS "plan", COALESCE(s.limits_snapshot, t.limits) AS limits FROM billing_subscriptions s
      JOIN billing_tiers t ON t.id = s.tier_id WHERE s.tenant_id = $1 AND s.live_at IS NOT NULL
      ORDER BY s.live_at DESC LIMIT 1`,
     [tenantId],

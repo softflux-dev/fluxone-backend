@@ -92,7 +92,7 @@ test('downgrade immediately: nothing is charged, the difference becomes credit, 
   assert.equal((await adjustments(t)).length, before, 'no charge when downgrading')
   assert.equal((await activeSub(t)).credit, 150)
   await fastForwardUpcoming(t)
-  const issued = (await invoices(t)).find((i) => i.items.includes('TEST A 100') && i.status === 'unpaid' && i.issueDate <= dayOffset(0))
+  const issued = (await invoices(t)).find((i) => i.items.includes('TEST A 100') && (i.status === 'unpaid' || i.status === 'paid') && i.issueDate <= dayOffset(0))
   assert.ok(issued, 'next invoice issued')
   assert.equal(issued.amount, 0, 'credit covers the whole 100 price')
   assert.ok(issued.items.includes('Credit from plan change'))
@@ -179,6 +179,98 @@ test('cancel a scheduled change: the current plan continues and its upcoming inv
   const up = (await invoices(t)).filter((i) => i.status === 'upcoming')
   assert.equal(up.length, 1, 'upcoming invoice of the current plan is back')
   await assert.rejects(s.cancelScheduled(t, ACTOR), (e) => e.status === 409)
+})
+
+test('standard plan change always starts at the next billing cycle (rule: standard to standard)', async () => {
+  const t = await newCompany('standard target')
+  const a = await customTier(t, 'TEST A 100', 100)
+  await s.assignPlan(t, a, ACTOR)
+  const std = await s.createTier({ name: `TEST Std ${stamp}`, price: 50, billingCycle: 'monthly', limits: LIMITS }, ACTOR)
+  createdStandard.push(std.id)
+  await assert.rejects(s.assignPlan(t, std.id, ACTOR, { immediate: true }), (e) => e.status === 422)
+  await assert.rejects(s.assignPlan(t, std.id, ACTOR, { startsAt: new Date(Date.now() + 3600000).toISOString() }), (e) => e.status === 422)
+  await s.assignPlan(t, std.id, ACTOR)
+  assert.ok(await scheduledSub(t), 'change is scheduled for the next billing cycle')
+})
+
+test('Flow 6: a tier edit reaches each company at its next billing cycle, not before', async () => {
+  const t = await newCompany('tier edit')
+  const tier = await s.createTier({ name: `TEST Edit ${stamp}`, price: 100, billingCycle: 'monthly', limits: LIMITS }, ACTOR)
+  createdStandard.push(tier.id)
+  await s.assignPlan(t, tier.id, ACTOR)
+  const before = await invoices(t)
+  const issued = before.find((i) => i.status === 'unpaid')
+  const snap = async () => (await query(
+    `SELECT price_snapshot::float8 AS price, limits_snapshot->'maxBranches'->>'value' AS branches, terms_effective_on::text AS "effectiveOn"
+     FROM billing_subscriptions WHERE tenant_id = $1 AND status = 'active'`, [t])).rows[0]
+
+  await s.updateTier(tier.id, { price: 150, limits: { ...LIMITS, maxBranches: 20 } }, ACTOR)
+  // Not yet: the company keeps its terms until its next billing cycle.
+  const pending = await snap()
+  assert.equal(pending.price, 100)
+  assert.equal(pending.branches, '10')
+  assert.ok(pending.effectiveOn, 'effective date is set')
+  const change = await s.pendingTierChangeFor(t)
+  assert.equal(change.kind, 'upgrade')
+  assert.equal(change.effectiveOn, pending.effectiveOn)
+  // The upcoming invoice shows the new price; the invoice already issued is unchanged.
+  const upcoming = (await invoices(t)).find((i) => i.status === 'upcoming')
+  assert.equal(upcoming.amount, 150)
+  assert.equal((await invoices(t)).find((i) => i.id === issued.id).amount, 100)
+
+  // At the effective date: the terms switch, the upcoming invoice is issued at the new price and a new one is created.
+  await s.settleBilling(new Date(`${pending.effectiveOn}T00:30:00Z`))
+  const applied = await snap()
+  assert.equal(applied.price, 150)
+  assert.equal(applied.branches, '20')
+  assert.equal(await s.pendingTierChangeFor(t), null)
+  const after = await invoices(t)
+  assert.equal(after.find((i) => i.id === upcoming.id).status, 'unpaid')
+  assert.equal(after.find((i) => i.status === 'upcoming').amount, 150)
+})
+
+test('Flow 6: an edit reverted before the cycle leaves nothing pending', async () => {
+  const t = await newCompany('tier edit revert')
+  const tier = await s.createTier({ name: `TEST Revert ${stamp}`, price: 80, billingCycle: 'monthly', limits: LIMITS }, ACTOR)
+  createdStandard.push(tier.id)
+  await s.assignPlan(t, tier.id, ACTOR)
+  await s.updateTier(tier.id, { price: 90 }, ACTOR)
+  assert.ok(await s.pendingTierChangeFor(t))
+  await s.updateTier(tier.id, { price: 80 }, ACTOR)
+  assert.equal(await s.pendingTierChangeFor(t), null)
+})
+
+test('an immediate plan change adjustment is due in 48 hours (option B)', async () => {
+  const t = await newCompany('adjust due')
+  const a = await customTier(t, 'TEST A 100', 100)
+  const b = await customTier(t, 'TEST B 250', 250)
+  await s.assignPlan(t, a, ACTOR)
+  await s.assignPlan(t, b, ACTOR, { immediate: true })
+  const { rows: [adj] } = await query(
+    `SELECT issue_date::text AS issue, due_date::text AS due FROM billing_invoices WHERE tenant_id = $1 AND items::text LIKE '%Plan change adjustment%'`, [t])
+  const days = Math.round((Date.parse(adj.due) - Date.parse(adj.issue)) / 86400000)
+  assert.equal(days, 2)
+})
+
+test('a free custom plan gets its own PKR 0 invoice, recorded as Paid', async () => {
+  const t = await newCompany('free custom')
+  const f = await customTier(t, 'TEST Free Custom', 0)
+  await s.assignPlan(t, f, ACTOR)
+  const inv = await invoices(t)
+  assert.equal(inv.length, 1)
+  assert.equal(inv[0].status, 'paid')
+  assert.equal(inv[0].amount, 0)
+})
+
+test('tier edit review: counts the companies on the tier and those already above a new limit', async () => {
+  const t = await newCompany('impact')
+  const tier = await s.createTier({ name: `TEST Impact ${stamp}`, price: 60, billingCycle: 'monthly', limits: LIMITS }, ACTOR)
+  createdStandard.push(tier.id)
+  await s.assignPlan(t, tier.id, ACTOR)
+  const r = await s.tierEditImpact(tier.id, { limits: { ...LIMITS, maxBranches: 0 } })
+  assert.equal(r.companies, 1)
+  assert.equal(r.overLimit, 0, 'no branches yet, so nothing is above the new limit')
+  assert.equal(r.changed, true)
 })
 
 test('over-limit detection: only keys above their numeric limit count (D27 to D28 helper)', () => {

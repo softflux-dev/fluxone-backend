@@ -34,6 +34,11 @@ const TEMPLATES = {
     subject: `Your plan has been changed to ${v.plan}`,
     text: `Hello ${v.name}, your plan has been changed to ${v.plan}, effective ${v.effectiveOn}. ${v.detail || ''} For questions, contact ${v.supportEmail} or ${v.supportPhone}.`,
   }),
+  // Flow 6: a tier edit reaches the company at its next billing cycle (v.effectiveOn).
+  tier_changed: (v) => ({
+    subject: v.kind === 'upgrade' ? `Good news! Your ${v.plan} plan now includes more` : `Your ${v.plan} plan is changing on ${v.effectiveOn}`,
+    text: `Hello ${v.name}, your ${v.plan} plan is changing from ${v.effectiveOn}. ${v.lines} Until then your current plan and prices apply. ${v.overNote || ''} For questions, contact ${v.supportEmail} or ${v.supportPhone}.`,
+  }),
   over_limit_started: (v) => ({
     subject: 'Your company is over its plan limit',
     text: `Hello ${v.name}, the number of ${v.item} is over the limit of your plan ${v.plan}. You have ${v.hours} hours to reduce it. New items cannot be added after that. Contact ${v.supportEmail} or ${v.supportPhone} for help.`,

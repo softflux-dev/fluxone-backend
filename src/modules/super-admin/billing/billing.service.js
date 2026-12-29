@@ -2,8 +2,8 @@
 import { query, withTransaction } from '../../../config/db.js'
 import { queueNotice, dispatchPending } from './billing.notify.js'
 import { applyCredit, changeAmounts } from './billing.pricing.js'
-import { resetOverLimitClock, OVER_LIMIT_HOURS } from './billing.usage.js'
-import { enforceOverLimit, goLive, goLiveForInvoice } from './billing.planblock.js'
+import { resetOverLimitClock, OVER_LIMIT_HOURS, usageFor, overKeys, USAGE_LABELS } from './billing.usage.js'
+import { enforceOverLimit, goLive, goLiveForInvoice, liftSystemBlocks } from './billing.planblock.js'
 
 export const LIMIT_KEYS = [
   'maxBranches', 'maxBranchManagers', 'maxInventoryManagers', 'maxCashiers', 'maxTotalEmployees', 'maxProducts', 'maxBundles',
@@ -125,7 +125,8 @@ export async function createTier(input, actor) {
   return withTransaction(async (client) => {
     await ensureUniqueStandardName(client, name)
     const { rows: def } = await client.query(`SELECT 1 FROM billing_tiers WHERE is_default LIMIT 1`)
-    const makeDefault = Boolean(input.isDefault) && def.length === 0
+    // A default tier must always exist: the first standard tier becomes the default automatically.
+    const makeDefault = def.length === 0
     const { rows } = await client.query(
       `INSERT INTO billing_tiers (name, kind, description, price, billing_cycle, limits, status, is_default)
        VALUES ($1, 'standard', $2, $3, $4, $5, $6, $7) RETURNING id`,
@@ -137,7 +138,9 @@ export async function createTier(input, actor) {
   })
 }
 
-export async function updateTier(id, input, actor) {
+// Flow 6: a tier edit is saved at once for new assignments, but each company on the tier keeps its terms
+// until its next billing cycle (see applyTierEdit).
+async function updateTierTx(id, input, actor) {
   return withTransaction(async (client) => {
     const old = await loadTier(client, id)
     if (!old) throw httpError(404, 'Tier not found.')
@@ -154,8 +157,124 @@ export async function updateTier(id, input, actor) {
     )
     const tier = await loadTier(client, id)
     await audit(client, actor, 'Tier edited', 'tier', id, tier.name, tierSnapshot(old), tierSnapshot(tier))
+    await applyTierEdit(client, tier, actor)
     return tier
   })
+}
+
+// ---- Tier edits (Flow 6) ----------------------------------------------------------------
+
+const LIMIT_TEXT = (l) => (l?.unlimited ? Infinity : Number(l?.value ?? 0))
+const LIMIT_SHOW = (l) => (l?.unlimited ? 'Unlimited' : String(Number(l?.value ?? 0)))
+
+// What changes between two sets of terms (price, billing cycle, limits). Used for the audit label, the
+// notice and the Company Admin banner. `kind` is upgrade, downgrade, mixed or price.
+export function describeTermsChange(oldT, newT) {
+  const lines = []
+  let up = false
+  let down = false
+  for (const key of LIMIT_KEYS) {
+    const a = oldT.limits?.[key]
+    const b = newT.limits?.[key]
+    const av = LIMIT_TEXT(a)
+    const bv = LIMIT_TEXT(b)
+    if (av === bv) continue
+    if (bv > av) up = true
+    else down = true
+    lines.push(`${USAGE_LABELS[key]}: ${LIMIT_SHOW(a)} to ${LIMIT_SHOW(b)}.`)
+  }
+  const priceChanged = Number(oldT.price) !== Number(newT.price) || (oldT.billingCycle || null) !== (newT.billingCycle || null)
+  if (priceChanged) lines.push(`Price: PKR ${Number(oldT.price)} to PKR ${Number(newT.price)}${newT.billingCycle ? ` ${newT.billingCycle}` : ''}.`)
+  const limitsChanged = up || down
+  const label = limitsChanged && priceChanged ? 'Tier limits and price changed'
+    : limitsChanged ? (up && !down ? 'Tier limits upgraded' : down && !up ? 'Tier limits downgraded' : 'Tier limits changed')
+      : priceChanged ? 'Tier price changed' : null
+  const kind = limitsChanged ? (up && !down ? 'upgrade' : down && !up ? 'downgrade' : 'mixed') : priceChanged ? 'price' : null
+  return { changed: Boolean(label), label, kind, lines: lines.join(' '), priceChanged, limitsUp: up, limitsDown: down }
+}
+
+// The date a company's pending tier edit takes effect: its next billing date. A free plan has no invoice
+// cycle, so it takes the next monthly date after its start (or the new cycle once it becomes paid).
+async function effectiveDateFor(client, sub, tier) {
+  const next = await nextBillingDate(client, sub)
+  if (next) return next
+  const cycle = tier.price > 0 && tier.billingCycle ? tier.billingCycle : 'monthly'
+  const today = isoDate(new Date())
+  let d = isoDate(sub.startsAt)
+  while (d <= today) d = addCycle(d, cycle)
+  return d
+}
+
+// Every active company on the tier takes the new terms at its own next billing cycle. Its upcoming invoice
+// shows the new price now. Invoices already issued never change. A notice and a plan history entry are written.
+async function applyTierEdit(client, tier, actor) {
+  const { rows: subs } = await client.query(
+    `SELECT s.id, s.tenant_id AS "tenantId", s.starts_at AS "startsAt", s.price_snapshot::float8 AS price,
+            s.billing_cycle_snapshot AS "billingCycle", s.limits_snapshot AS limits, s.terms_effective_on::text AS "effectiveOn"
+     FROM billing_subscriptions s WHERE s.tier_id = $1 AND s.status = 'active'`,
+    [tier.id],
+  )
+  for (const sub of subs) {
+    const change = describeTermsChange(
+      { price: sub.price, billingCycle: sub.billingCycle, limits: sub.limits },
+      { price: tier.price, billingCycle: tier.billingCycle, limits: tier.limits },
+    )
+    if (!change.changed) {
+      // The edit was reverted to what the company already has: nothing is pending.
+      await client.query(`UPDATE billing_subscriptions SET terms_effective_on = NULL WHERE id = $1`, [sub.id])
+      continue
+    }
+    const effective = sub.effectiveOn || (await effectiveDateFor(client, sub, tier))
+    if (change.priceChanged) {
+      const { rows: upcoming } = await client.query(
+        `SELECT id, period_start::text AS "periodStart", period_end::text AS "periodEnd" FROM billing_invoices
+         WHERE subscription_id = $1 AND status = 'upcoming'`,
+        [sub.id],
+      )
+      if (upcoming.length) {
+        for (const inv of upcoming) {
+          await client.query(
+            `UPDATE billing_invoices SET price = $2, plan_name = $3, items = $4::jsonb WHERE id = $1`,
+            [inv.id, tier.price, tier.name, JSON.stringify([{ description: `${tier.name} (${inv.periodStart} to ${inv.periodEnd})`, amount: tier.price }])],
+          )
+        }
+      } else if (tier.price > 0 && tier.billingCycle) {
+        // A free company that now pays: its first paid invoice is created for the effective date.
+        await createUpcoming(client, { id: sub.id, tenantId: sub.tenantId }, tier, effective)
+      }
+    }
+    await client.query(`UPDATE billing_subscriptions SET terms_effective_on = $2 WHERE id = $1`, [sub.id, effective])
+    const over = overKeys({ limits: tier.limits }, await usageFor(sub.tenantId, (sql, params) => client.query(sql, params)))
+    const overNote = change.limitsDown && over.length
+      ? `Your company is above the new limit for ${over.map((k) => USAGE_LABELS[k]).join(', ')}. From ${effective} you have 48 hours to bring usage within the limit by choosing which branches, employees and desktop app users stay active. After that the excess is blocked automatically. Nothing is deleted.`
+      : ''
+    const company = await loadCompany(client, sub.tenantId)
+    await queueNotice(client, {
+      tenantId: sub.tenantId, key: `tier-edit:${sub.id}:${new Date().toISOString()}`, template: 'tier_changed',
+      vars: { plan: tier.name, effectiveOn: effective, kind: change.kind, lines: change.lines, overNote },
+    })
+    await audit(client, actor, change.label, 'company', sub.tenantId, company.name,
+      { price: sub.price, billingCycle: sub.billingCycle, limits: sub.limits },
+      { tier: tier.name, price: tier.price, billingCycle: tier.billingCycle, limits: tier.limits, effectiveOn: effective })
+  }
+}
+
+// The change a company has waiting for its next billing cycle, or null. Used for the Company Admin banner and the Super Admin views.
+export async function pendingTierChangeFor(tenantId) {
+  const { rows: [r] } = await query(
+    `SELECT t.name AS plan, t.price::float8 AS "newPrice", t.billing_cycle AS "newCycle", t.limits AS "newLimits",
+            s.price_snapshot::float8 AS price, s.billing_cycle_snapshot AS "billingCycle", s.limits_snapshot AS limits,
+            s.terms_effective_on::text AS "effectiveOn"
+     FROM billing_subscriptions s JOIN billing_tiers t ON t.id = s.tier_id
+     WHERE s.tenant_id = $1 AND s.status = 'active'`,
+    [tenantId],
+  )
+  if (!r || !r.effectiveOn) return null
+  const change = describeTermsChange(
+    { price: r.price, billingCycle: r.billingCycle, limits: r.limits },
+    { price: r.newPrice, billingCycle: r.newCycle, limits: r.newLimits },
+  )
+  return change.changed ? { plan: r.plan, effectiveOn: r.effectiveOn, ...change } : null
 }
 
 export async function setTierStatus(id, active, actor) {
@@ -243,7 +362,8 @@ async function startInvoices(client, sub, tier, startsAt, actor) {
     })
     return row.id
   }
-  if (tier.price <= 0 && tier.kind === 'standard') {
+  // A free plan (standard or custom) gets its own PKR 0 invoice, recorded as Paid (Flow 1 step 7).
+  if (tier.price <= 0) {
     const row = await insertInvoice(client, {
       sub, tier, type, amount: 0, issueDate: startsAt, dueDate: startsAt, paidAt: startsAt,
       periodStart: startsAt, periodEnd: dayBefore(addCycle(startsAt, tier.billingCycle || 'monthly')), status: 'paid',
@@ -278,7 +398,7 @@ async function createUpcoming(client, sub, tier, periodStart) {
 // Money for a plan change inside a paid period (immediate or chosen time).
 // Upgrade: the difference is invoiced now. Downgrade: the difference is kept as credit for the next invoice.
 // The old plan's upcoming invoice is cancelled; the new plan's invoice starts at the old next billing date.
-async function adjustForChange(client, { oldSub, oldTier, newSub, newTier, at }) {
+async function adjustForChange(client, { oldSub, oldTier, newSub, newTier, at, dueDays = null }) {
   const nextDate = await nextBillingDate(client, oldSub)
   await client.query(`UPDATE billing_invoices SET status = 'cancelled', reason = 'Plan changed' WHERE subscription_id = $1 AND status = 'upcoming'`, [oldSub.id])
   const { charge, credit } = changeAmounts({ oldPrice: oldTier.price, newPrice: newTier.price })
@@ -289,7 +409,7 @@ async function adjustForChange(client, { oldSub, oldTier, newSub, newTier, at })
   if (charge > 0) {
     invoiceId = (await insertInvoice(client, {
       sub: newSub, tier: newTier, type: newTier.kind === 'standard' ? 'subscription' : newTier.kind,
-      amount: charge, issueDate: atDate, dueDate: addDays(atDate, await paymentTerm(client)),
+      amount: charge, issueDate: atDate, dueDate: addDays(atDate, dueDays ?? (await paymentTerm(client))),
       periodStart: atDate, periodEnd, status: 'unpaid',
       items: [{ description: `Plan change adjustment (${breakdown})`, amount: charge }],
     })).id
@@ -341,14 +461,40 @@ async function insertInvoice(client, inv) {
   return row
 }
 
-// Starts a subscription on `tier` at `startsAt`. Returns the new subscription row.
+// Starts a subscription on `tier` at `startsAt`. Returns the new subscription row. It keeps its own copy of the terms.
 async function activate(client, tenantId, tier, startsAt, status, actor) {
   const { rows } = await client.query(
-    `INSERT INTO billing_subscriptions (tenant_id, tier_id, tier_name, tier_kind, status, starts_at, changed_by)
-     VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id, tenant_id AS "tenantId"`,
-    [tenantId, tier.id, tier.name, tier.kind, status, startsAt, actor],
+    `INSERT INTO billing_subscriptions (tenant_id, tier_id, tier_name, tier_kind, status, starts_at, changed_by,
+                                        price_snapshot, billing_cycle_snapshot, limits_snapshot)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb) RETURNING id, tenant_id AS "tenantId"`,
+    [tenantId, tier.id, tier.name, tier.kind, status, startsAt, actor, tier.price, tier.billingCycle || null, JSON.stringify(tier.limits)],
   )
   return { id: rows[0].id, tenantId: rows[0].tenantId, tierId: tier.id }
+}
+
+// The terms a subscription is billed and enforced on: its own copy, not the tier's latest values.
+async function subscriptionTerms(client, sub) {
+  const { rows: [r] } = await client.query(
+    `SELECT t.id, t.name, t.kind, t.tenant_id AS "tenantId", s.price_snapshot::float8 AS price,
+            s.billing_cycle_snapshot AS "billingCycle", s.limits_snapshot AS limits
+     FROM billing_subscriptions s JOIN billing_tiers t ON t.id = s.tier_id WHERE s.id = $1`,
+    [sub.id],
+  )
+  return r || null
+}
+
+// Copies the tier's current terms into the subscription (the start of a billing cycle). Returns whether the limits changed.
+async function refreshSnapshot(client, subId, tier) {
+  const { rows: [cur] } = await client.query(
+    `SELECT (limits_snapshot IS DISTINCT FROM $2::jsonb) AS "limitsChanged" FROM billing_subscriptions WHERE id = $1`,
+    [subId, JSON.stringify(tier.limits)],
+  )
+  await client.query(
+    `UPDATE billing_subscriptions SET price_snapshot = $2, billing_cycle_snapshot = $3, limits_snapshot = $4::jsonb,
+            tier_name = $5, terms_effective_on = NULL WHERE id = $1`,
+    [subId, tier.price, tier.billingCycle || null, JSON.stringify(tier.limits), tier.name],
+  )
+  return { limitsChanged: Boolean(cur?.limitsChanged) }
 }
 
 // Change a company's plan (D22, D23, D34, D40 to D42).
@@ -395,11 +541,15 @@ async function assignPlanTx(tenantId, tierId, actor, { startsAt, immediate = fal
     let endNow = false
     let detail = ''
     if (current) {
-      currentTier = await loadTier(client, current.tierId)
+      currentTier = await subscriptionTerms(client, current)
       const paid = currentTier && currentTier.price > 0 && currentTier.kind !== 'enterprise'
       if (paid) {
         replaces = current
         const next = await nextBillingDate(client, current)
+        // A standard plan always starts at the next billing cycle, with no option (rule: standard to standard).
+        if (tier.kind === 'standard' && (immediate || startsAt)) {
+          throw httpError(422, 'A standard plan starts at the next billing cycle. Immediate and chosen-time changes are for custom plans only.')
+        }
         if (immediate) {
           start = now
           adjusts = true
@@ -430,11 +580,13 @@ async function assignPlanTx(tenantId, tierId, actor, { startsAt, immediate = fal
       await client.query(`UPDATE billing_subscriptions SET adjusts_period = true WHERE id = $1`, [sub.id])
     }
     if (endNow) {
-      const r = await adjustForChange(client, { oldSub: current, oldTier: currentTier, newSub: { ...sub, tenantId }, newTier: tier, at: start })
+      const r = await adjustForChange(client, { oldSub: current, oldTier: currentTier, newSub: { ...sub, tenantId }, newTier: tier, at: start, dueDays: 2 })
       detail = r.charge > 0
         ? `An adjustment of PKR ${r.charge} is invoiced now (${r.breakdown}).`
         : `PKR ${r.credit} is kept as credit and applied to your next invoice (${r.breakdown}).`
-      await markLiveOrPending(client, { ...sub, tenantId }, r.invoiceId, start)
+      // Moving onto a free plan also issues its PKR 0 invoice, recorded as Paid.
+      const freeInvoiceId = tier.price <= 0 ? await startInvoices(client, { ...sub, tenantId }, tier, isoDate(startDate), actor) : null
+      await markLiveOrPending(client, { ...sub, tenantId }, freeInvoiceId || r.invoiceId, start)
     } else if (isScheduled && adjusts) {
       detail = `The change takes effect on ${isoDate(start)}. The price adjustment is invoiced or credited at that time.`
     } else if (isScheduled) {
@@ -538,7 +690,7 @@ export async function companyPlan(tenantId) {
   if (!company) throw httpError(404, 'Company not found.')
   const { rows: current } = await query(
     `SELECT s.id, s.tier_id AS "tierId", s.tier_name AS "tierName", s.tier_kind AS "tierKind", s.starts_at AS "startsAt",
-            t.price::float8 AS price, t.billing_cycle AS "billingCycle", t.limits, t.white_label AS "whiteLabel",
+            s.price_snapshot::float8 AS price, s.billing_cycle_snapshot AS "billingCycle", s.limits_snapshot AS limits, t.white_label AS "whiteLabel",
             t.provisioning_status AS "provisioningStatus"
      FROM billing_subscriptions s JOIN billing_tiers t ON t.id = s.tier_id
      WHERE s.tenant_id = $1 AND s.status = 'active'`,
@@ -564,6 +716,7 @@ export async function companyPlan(tenantId) {
     current: current[0] || null,
     scheduled: scheduled[0] || null,
     upcomingInvoice: upcoming[0] || null,
+    pendingTierChange: await pendingTierChangeFor(tenantId),
     history,
   }
 }
@@ -727,14 +880,30 @@ async function settleTx(client, now = new Date()) {
     await client.query(`UPDATE billing_subscriptions SET status = 'ended', ends_at = $2 WHERE tenant_id = $1 AND status = 'active'`, [s.tenantId, s.startsAt])
     await client.query(`UPDATE billing_subscriptions SET status = 'active' WHERE id = $1`, [s.id])
     const tier = await loadTier(client, s.tierId)
+    await refreshSnapshot(client, s.id, tier)
     let invoiceId = null
     if (flags?.adjusts && old) {
-      const oldTier = await loadTier(client, old.tierId)
+      const oldTier = await subscriptionTerms(client, old)
       invoiceId = (await adjustForChange(client, { oldSub: old, oldTier, newSub: { id: s.id, tenantId: s.tenantId }, newTier: tier, at: s.startsAt })).invoiceId
     } else {
       invoiceId = await startInvoices(client, { id: s.id, tenantId: s.tenantId }, tier, isoDate(s.startsAt), 'system')
     }
     await markLiveOrPending(client, { id: s.id, tenantId: s.tenantId }, invoiceId, s.startsAt)
+  }
+  // 1b. Tier edits whose effective date has come: each company takes the tier's current terms (Flow 6).
+  const { rows: edits } = await client.query(
+    `SELECT s.id, s.tenant_id AS "tenantId", s.tier_id AS "tierId" FROM billing_subscriptions s
+     WHERE s.status = 'active' AND s.terms_effective_on IS NOT NULL AND s.terms_effective_on <= $1::date`,
+    [today],
+  )
+  for (const e of edits) {
+    const tier = await loadTier(client, e.tierId)
+    const { limitsChanged } = await refreshSnapshot(client, e.id, tier)
+    if (limitsChanged) {
+      // The new limits are in force: blocks the plan now has room for are restored, and the 48-hour clock restarts.
+      await liftSystemBlocks(client, e.tenantId)
+      await resetOverLimitClock(client, e.tenantId, now)
+    }
   }
   // 2. Upcoming invoices whose issue date has come become Unpaid, and the next period is created.
   const { rows: due } = await client.query(
@@ -756,11 +925,20 @@ async function settleTx(client, now = new Date()) {
       await client.query(`UPDATE billing_subscriptions SET credit = $2 WHERE id = $1`, [inv.subscriptionId, r.remaining])
       inv.amount = r.due
     }
-    await client.query(`UPDATE billing_invoices SET status = 'unpaid' WHERE id = $1`, [inv.id])
-    await queueNotice(client, {
-      tenantId: inv.tenantId, invoiceId: inv.id, key: `issued:${inv.id}`, template: 'issued',
-      vars: { invoiceId: inv.displayId, plan: inv.plan, period: `${inv.periodStart} to ${inv.periodEnd}`, amount: inv.amount, dueDate: inv.dueDate },
-    })
+    if (inv.amount > 0) {
+      await client.query(`UPDATE billing_invoices SET status = 'unpaid' WHERE id = $1`, [inv.id])
+      await queueNotice(client, {
+        tenantId: inv.tenantId, invoiceId: inv.id, key: `issued:${inv.id}`, template: 'issued',
+        vars: { invoiceId: inv.displayId, plan: inv.plan, period: `${inv.periodStart} to ${inv.periodEnd}`, amount: inv.amount, dueDate: inv.dueDate },
+      })
+    } else {
+      // Nothing to collect (a free plan, or a tier edited to PKR 0): recorded as Paid automatically (Flow 6.6).
+      await client.query(`UPDATE billing_invoices SET status = 'paid', paid_at = issue_date, payment_method = 'Other' WHERE id = $1`, [inv.id])
+      await queueNotice(client, {
+        tenantId: inv.tenantId, invoiceId: inv.id, key: `free:${inv.id}`, template: 'free_plan',
+        vars: { invoiceId: inv.displayId, plan: inv.plan },
+      })
+    }
     const { rows: subs } = await client.query(
       `SELECT s.id, s.tenant_id AS "tenantId", s.tier_id AS "tierId" FROM billing_subscriptions s
        WHERE s.id = $1 AND s.status = 'active'`,
@@ -865,6 +1043,7 @@ const withEmails = (fn) => async (...args) => {
   await dispatchPending()
   return result
 }
+export const updateTier = withEmails(updateTierTx)
 export const assignPlan = withEmails(assignPlanTx)
 export const createCustomTier = withEmails(createCustomTierTx)
 export const createEnterpriseLicense = withEmails(createEnterpriseLicenseTx)
@@ -931,6 +1110,7 @@ export async function listAssignments() {
       startedAt: slot.active ? isoDate(slot.active.startsAt) : null,
       nextBillingDate: null,
       pending: slot.scheduled ? { tierId: slot.scheduled.tierId, effectiveOn: isoDate(slot.scheduled.startsAt) } : null,
+      pendingTierChange: await pendingTierChangeFor(tenantId),
       usage: slot.active ? await usageFor(tenantId) : {},
       history: slot.history.map((h) => ({
         at: String(h.startsAt).slice(0, 16).replace('T', ' '), by: h.changedBy || 'System', from: '', to: h.tierName,
@@ -961,3 +1141,26 @@ async function sendReminderTx(id, actor) {
   })
 }
 export const sendReminder = withEmails(sendReminderTx)
+
+// Review before a tier edit is saved: how many companies are on the tier and how many of them are already
+// above the new limits (a lowered limit). Nothing is changed.
+export async function tierEditImpact(id, input = {}) {
+  const db = { query: (sql, params) => query(sql, params) }
+  const tier = await loadTier(db, id)
+  if (!tier) throw httpError(404, 'Tier not found.')
+  if (tier.kind === 'enterprise') throw httpError(409, 'An enterprise license is changed from its license record, not as a tier.')
+  const limits = input.limits ? normalizeLimits(input.limits) : tier.limits
+  const { rows: subs } = await query(
+    `SELECT s.tenant_id AS "tenantId" FROM billing_subscriptions s WHERE s.tier_id = $1 AND s.status = 'active'`,
+    [id],
+  )
+  let overLimit = 0
+  for (const sub of subs) {
+    if (overKeys({ limits }, await usageFor(sub.tenantId)).length) overLimit += 1
+  }
+  const change = describeTermsChange(
+    { price: tier.price, billingCycle: tier.billingCycle, limits: tier.limits },
+    { price: input.price ?? tier.price, billingCycle: input.billingCycle ?? tier.billingCycle, limits },
+  )
+  return { companies: subs.length, overLimit, changed: change.changed, label: change.label, lines: change.lines, kind: change.kind }
+}

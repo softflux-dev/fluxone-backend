@@ -98,7 +98,7 @@ test('an upgrade restores system blocks only as far as the new limit allows', as
   await withTransaction((client) => liftSystemBlocks(client, tenantId))
   assert.equal((await statusOf(c)).marker, 'system')
   // Limit raised to 5 (an upgrade): the blocked branch comes back.
-  await query(`UPDATE billing_tiers SET limits = jsonb_set(limits, '{maxBranches}', '{"value": 5}') WHERE tenant_id = $1 AND name = 'Block test'`, [tenantId])
+  await query(`UPDATE billing_subscriptions SET limits_snapshot = jsonb_set(limits_snapshot, '{maxBranches}', '{"value": 5}') WHERE tenant_id = $1 AND status = 'active'`, [tenantId])
   await withTransaction((client) => liftSystemBlocks(client, tenantId))
   assert.deepEqual(await statusOf(c), { status: 'open', marker: null })
 })
