@@ -53,7 +53,7 @@ export async function companyOverview(tenantId) {
     const over = pending.limitsDown ? ' Your usage is above some of the new limits: you will have 48 hours from that date to bring it within them.' : ''
     banners.push({
       tone: 'amber',
-      text: pending.kind === 'upgrade'
+      text: pending.good
         ? `Good news! Your ${pending.plan} plan now includes more from ${date}. ${pending.lines}`
         : `Your ${pending.plan} plan changes on ${date}. ${pending.lines}${over}`,
     })

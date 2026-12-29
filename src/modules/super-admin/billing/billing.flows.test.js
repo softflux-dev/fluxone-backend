@@ -331,6 +331,14 @@ test('Flow 7.6: the default tier cannot be deactivated or deleted, and an inacti
   await assert.rejects(s.setDefaultTier(inactive.id, ACTOR), (e) => e.status === 409)
 })
 
+test('Flow 6.5 and 6.6: a price rise is neutral, a price cut is good news (congratulations banner)', () => {
+  const L = { maxBranches: 2 }
+  const rise = s.describeTermsChange({ price: 100, billingCycle: 'monthly', limits: L }, { price: 150, billingCycle: 'monthly', limits: L })
+  const cut = s.describeTermsChange({ price: 150, billingCycle: 'monthly', limits: L }, { price: 100, billingCycle: 'monthly', limits: L })
+  assert.equal(rise.kind, 'price'); assert.equal(rise.good, false)
+  assert.equal(cut.kind, 'price'); assert.equal(cut.good, true)
+})
+
 test('over-limit detection: only keys above their numeric limit count (D27 to D28 helper)', () => {
   const plan = { limits: { maxBranches: { value: 2 }, maxCashiers: { unlimited: true }, maxProducts: { value: 5 } } }
   assert.deepEqual(overKeys(plan, { maxBranches: 3, maxCashiers: 99, maxProducts: 5 }), ['maxBranches'])

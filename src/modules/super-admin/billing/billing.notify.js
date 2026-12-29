@@ -36,7 +36,7 @@ const TEMPLATES = {
   }),
   // Flow 6: a tier edit reaches the company at its next billing cycle (v.effectiveOn).
   tier_changed: (v) => ({
-    subject: v.kind === 'upgrade' ? `Good news! Your ${v.plan} plan now includes more` : `Your ${v.plan} plan is changing on ${v.effectiveOn}`,
+    subject: v.good ? `Good news! Your ${v.plan} plan now includes more` : `Your ${v.plan} plan is changing on ${v.effectiveOn}`,
     text: `Hello ${v.name}, your ${v.plan} plan is changing from ${v.effectiveOn}. ${v.lines} Until then your current plan and prices apply. ${v.overNote || ''} For questions, contact ${v.supportEmail} or ${v.supportPhone}.`,
   }),
   over_limit_started: (v) => ({
