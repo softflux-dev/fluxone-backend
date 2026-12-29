@@ -179,5 +179,6 @@ Juniors should not “restore” these:
 | `docs/HANDOVER.md` | This file |
 | `docs/MODULE_MAP.md` | HTTP ↔ folder map |
 | `docs/SYNC_FLOW.md` | POS sync endpoints + file walkthrough |
+| `docs/decisions/rules.md` | Billing rules and decisions (subscriptions, invoices, plan limits, tiers) |
 | `database/SCHEMA.md` | Coming |
 | `database/FLUXONE_SQL_GUIDE.md` / `fluxone.sql` | Coming — learning dump only |

@@ -31,6 +31,7 @@ Boot also runs migrations after a successful DB connection (`index.js`).
 | [docs/HANDOVER.md](./docs/HANDOVER.md) | Junior day-one: stack, auth sessions, logging, out-of-scope rules |
 | [docs/MODULE_MAP.md](./docs/MODULE_MAP.md) | HTTP prefix → real folder → entry routes |
 | [docs/SYNC_FLOW.md](./docs/SYNC_FLOW.md) | POS sync: push / bootstrap / delta + file roles |
+| [docs/decisions/rules.md](./docs/decisions/rules.md) | Billing rules and decisions (plan changes, money, over-limit, tiers, Flows 1 to 7) |
 
 Coming later in handover: `database/SCHEMA.md`, learning dump `database/fluxone.sql` (not wired into seed; prod schema stays migrations).
 
