@@ -125,7 +125,8 @@ export async function createTier(input, actor) {
   return withTransaction(async (client) => {
     await ensureUniqueStandardName(client, name)
     const { rows: def } = await client.query(`SELECT 1 FROM billing_tiers WHERE is_default LIMIT 1`)
-    const makeDefault = Boolean(input.isDefault) && def.length === 0
+    // A default tier must always exist: the first standard tier becomes the default automatically.
+    const makeDefault = def.length === 0
     const { rows } = await client.query(
       `INSERT INTO billing_tiers (name, kind, description, price, billing_cycle, limits, status, is_default)
        VALUES ($1, 'standard', $2, $3, $4, $5, $6, $7) RETURNING id`,
@@ -400,6 +401,10 @@ async function assignPlanTx(tenantId, tierId, actor, { startsAt, immediate = fal
       if (paid) {
         replaces = current
         const next = await nextBillingDate(client, current)
+        // A standard plan always starts at the next billing cycle, with no option (rule: standard to standard).
+        if (tier.kind === 'standard' && (immediate || startsAt)) {
+          throw httpError(422, 'A standard plan starts at the next billing cycle. Immediate and chosen-time changes are for custom plans only.')
+        }
         if (immediate) {
           start = now
           adjusts = true

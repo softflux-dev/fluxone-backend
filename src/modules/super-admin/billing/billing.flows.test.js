@@ -181,6 +181,18 @@ test('cancel a scheduled change: the current plan continues and its upcoming inv
   await assert.rejects(s.cancelScheduled(t, ACTOR), (e) => e.status === 409)
 })
 
+test('standard plan change always starts at the next billing cycle (rule: standard to standard)', async () => {
+  const t = await newCompany('standard target')
+  const a = await customTier(t, 'TEST A 100', 100)
+  await s.assignPlan(t, a, ACTOR)
+  const std = await s.createTier({ name: `TEST Std ${stamp}`, price: 50, billingCycle: 'monthly', limits: LIMITS }, ACTOR)
+  createdStandard.push(std.id)
+  await assert.rejects(s.assignPlan(t, std.id, ACTOR, { immediate: true }), (e) => e.status === 422)
+  await assert.rejects(s.assignPlan(t, std.id, ACTOR, { startsAt: new Date(Date.now() + 3600000).toISOString() }), (e) => e.status === 422)
+  await s.assignPlan(t, std.id, ACTOR)
+  assert.ok(await scheduledSub(t), 'change is scheduled for the next billing cycle')
+})
+
 test('over-limit detection: only keys above their numeric limit count (D27 to D28 helper)', () => {
   const plan = { limits: { maxBranches: { value: 2 }, maxCashiers: { unlimited: true }, maxProducts: { value: 5 } } }
   assert.deepEqual(overKeys(plan, { maxBranches: 3, maxCashiers: 99, maxProducts: 5 }), ['maxBranches'])
