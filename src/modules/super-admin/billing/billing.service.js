@@ -191,7 +191,9 @@ export function describeTermsChange(oldT, newT) {
     : limitsChanged ? (up && !down ? 'Tier limits upgraded' : down && !up ? 'Tier limits downgraded' : 'Tier limits changed')
       : priceChanged ? 'Tier price changed' : null
   const kind = limitsChanged ? (up && !down ? 'upgrade' : down && !up ? 'downgrade' : 'mixed') : priceChanged ? 'price' : null
-  return { changed: Boolean(label), label, kind, lines: lines.join(' '), priceChanged, limitsUp: up, limitsDown: down }
+  // good = the company gains: more limits, or a lower price with the same limits (Flow 6.6). Shows the congratulations banner.
+  const good = kind === 'upgrade' || (kind === 'price' && Number(newT.price) < Number(oldT.price))
+  return { changed: Boolean(label), label, kind, good, lines: lines.join(' '), priceChanged, limitsUp: up, limitsDown: down }
 }
 
 // The date a company's pending tier edit takes effect: its next billing date. A free plan has no invoice
@@ -252,7 +254,7 @@ async function applyTierEdit(client, tier, actor) {
     const company = await loadCompany(client, sub.tenantId)
     await queueNotice(client, {
       tenantId: sub.tenantId, key: `tier-edit:${sub.id}:${new Date().toISOString()}`, template: 'tier_changed',
-      vars: { plan: tier.name, effectiveOn: effective, kind: change.kind, lines: change.lines, overNote },
+      vars: { plan: tier.name, effectiveOn: effective, kind: change.kind, good: change.good, lines: change.lines, overNote },
     })
     await audit(client, actor, change.label, 'company', sub.tenantId, company.name,
       { price: sub.price, billingCycle: sub.billingCycle, limits: sub.limits },
