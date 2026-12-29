@@ -40,6 +40,7 @@ const wrapped = (fn) => h(async (req, res) => {
 router.get('/tiers', wrapped((req) => s.listTiers({ kind: req.query.kind, status: req.query.status, q: req.query.q })))
 router.post('/tiers', wrapped(async (req) => s.createTier(req.body, await actorOf(req))))
 router.patch('/tiers/:id', wrapped(async (req) => s.updateTier(req.params.id, req.body, await actorOf(req))))
+router.post('/tiers/:id/impact', wrapped((req) => s.tierEditImpact(req.params.id, req.body)))
 router.post('/tiers/:id/status', wrapped(async (req) => s.setTierStatus(req.params.id, Boolean(req.body.active), await actorOf(req))))
 router.post('/tiers/:id/default', wrapped(async (req) => s.setDefaultTier(req.params.id, await actorOf(req))))
 router.delete('/tiers/:id', wrapped(async (req) => s.deleteTier(req.params.id, await actorOf(req))))

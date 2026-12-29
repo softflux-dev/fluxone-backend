@@ -240,6 +240,39 @@ test('Flow 6: an edit reverted before the cycle leaves nothing pending', async (
   assert.equal(await s.pendingTierChangeFor(t), null)
 })
 
+test('an immediate plan change adjustment is due in 48 hours (option B)', async () => {
+  const t = await newCompany('adjust due')
+  const a = await customTier(t, 'TEST A 100', 100)
+  const b = await customTier(t, 'TEST B 250', 250)
+  await s.assignPlan(t, a, ACTOR)
+  await s.assignPlan(t, b, ACTOR, { immediate: true })
+  const { rows: [adj] } = await query(
+    `SELECT issue_date::text AS issue, due_date::text AS due FROM billing_invoices WHERE tenant_id = $1 AND items::text LIKE '%Plan change adjustment%'`, [t])
+  const days = Math.round((Date.parse(adj.due) - Date.parse(adj.issue)) / 86400000)
+  assert.equal(days, 2)
+})
+
+test('a free custom plan gets its own PKR 0 invoice, recorded as Paid', async () => {
+  const t = await newCompany('free custom')
+  const f = await customTier(t, 'TEST Free Custom', 0)
+  await s.assignPlan(t, f, ACTOR)
+  const inv = await invoices(t)
+  assert.equal(inv.length, 1)
+  assert.equal(inv[0].status, 'paid')
+  assert.equal(inv[0].amount, 0)
+})
+
+test('tier edit review: counts the companies on the tier and those already above a new limit', async () => {
+  const t = await newCompany('impact')
+  const tier = await s.createTier({ name: `TEST Impact ${stamp}`, price: 60, billingCycle: 'monthly', limits: LIMITS }, ACTOR)
+  createdStandard.push(tier.id)
+  await s.assignPlan(t, tier.id, ACTOR)
+  const r = await s.tierEditImpact(tier.id, { limits: { ...LIMITS, maxBranches: 0 } })
+  assert.equal(r.companies, 1)
+  assert.equal(r.overLimit, 0, 'no branches yet, so nothing is above the new limit')
+  assert.equal(r.changed, true)
+})
+
 test('over-limit detection: only keys above their numeric limit count (D27 to D28 helper)', () => {
   const plan = { limits: { maxBranches: { value: 2 }, maxCashiers: { unlimited: true }, maxProducts: { value: 5 } } }
   assert.deepEqual(overKeys(plan, { maxBranches: 3, maxCashiers: 99, maxProducts: 5 }), ['maxBranches'])

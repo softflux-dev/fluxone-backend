@@ -362,7 +362,8 @@ async function startInvoices(client, sub, tier, startsAt, actor) {
     })
     return row.id
   }
-  if (tier.price <= 0 && tier.kind === 'standard') {
+  // A free plan (standard or custom) gets its own PKR 0 invoice, recorded as Paid (Flow 1 step 7).
+  if (tier.price <= 0) {
     const row = await insertInvoice(client, {
       sub, tier, type, amount: 0, issueDate: startsAt, dueDate: startsAt, paidAt: startsAt,
       periodStart: startsAt, periodEnd: dayBefore(addCycle(startsAt, tier.billingCycle || 'monthly')), status: 'paid',
@@ -397,7 +398,7 @@ async function createUpcoming(client, sub, tier, periodStart) {
 // Money for a plan change inside a paid period (immediate or chosen time).
 // Upgrade: the difference is invoiced now. Downgrade: the difference is kept as credit for the next invoice.
 // The old plan's upcoming invoice is cancelled; the new plan's invoice starts at the old next billing date.
-async function adjustForChange(client, { oldSub, oldTier, newSub, newTier, at }) {
+async function adjustForChange(client, { oldSub, oldTier, newSub, newTier, at, dueDays = null }) {
   const nextDate = await nextBillingDate(client, oldSub)
   await client.query(`UPDATE billing_invoices SET status = 'cancelled', reason = 'Plan changed' WHERE subscription_id = $1 AND status = 'upcoming'`, [oldSub.id])
   const { charge, credit } = changeAmounts({ oldPrice: oldTier.price, newPrice: newTier.price })
@@ -408,7 +409,7 @@ async function adjustForChange(client, { oldSub, oldTier, newSub, newTier, at })
   if (charge > 0) {
     invoiceId = (await insertInvoice(client, {
       sub: newSub, tier: newTier, type: newTier.kind === 'standard' ? 'subscription' : newTier.kind,
-      amount: charge, issueDate: atDate, dueDate: addDays(atDate, await paymentTerm(client)),
+      amount: charge, issueDate: atDate, dueDate: addDays(atDate, dueDays ?? (await paymentTerm(client))),
       periodStart: atDate, periodEnd, status: 'unpaid',
       items: [{ description: `Plan change adjustment (${breakdown})`, amount: charge }],
     })).id
@@ -579,11 +580,13 @@ async function assignPlanTx(tenantId, tierId, actor, { startsAt, immediate = fal
       await client.query(`UPDATE billing_subscriptions SET adjusts_period = true WHERE id = $1`, [sub.id])
     }
     if (endNow) {
-      const r = await adjustForChange(client, { oldSub: current, oldTier: currentTier, newSub: { ...sub, tenantId }, newTier: tier, at: start })
+      const r = await adjustForChange(client, { oldSub: current, oldTier: currentTier, newSub: { ...sub, tenantId }, newTier: tier, at: start, dueDays: 2 })
       detail = r.charge > 0
         ? `An adjustment of PKR ${r.charge} is invoiced now (${r.breakdown}).`
         : `PKR ${r.credit} is kept as credit and applied to your next invoice (${r.breakdown}).`
-      await markLiveOrPending(client, { ...sub, tenantId }, r.invoiceId, start)
+      // Moving onto a free plan also issues its PKR 0 invoice, recorded as Paid.
+      const freeInvoiceId = tier.price <= 0 ? await startInvoices(client, { ...sub, tenantId }, tier, isoDate(startDate), actor) : null
+      await markLiveOrPending(client, { ...sub, tenantId }, freeInvoiceId || r.invoiceId, start)
     } else if (isScheduled && adjusts) {
       detail = `The change takes effect on ${isoDate(start)}. The price adjustment is invoiced or credited at that time.`
     } else if (isScheduled) {
@@ -1135,3 +1138,26 @@ async function sendReminderTx(id, actor) {
   })
 }
 export const sendReminder = withEmails(sendReminderTx)
+
+// Review before a tier edit is saved: how many companies are on the tier and how many of them are already
+// above the new limits (a lowered limit). Nothing is changed.
+export async function tierEditImpact(id, input = {}) {
+  const db = { query: (sql, params) => query(sql, params) }
+  const tier = await loadTier(db, id)
+  if (!tier) throw httpError(404, 'Tier not found.')
+  if (tier.kind === 'enterprise') throw httpError(409, 'An enterprise license is changed from its license record, not as a tier.')
+  const limits = input.limits ? normalizeLimits(input.limits) : tier.limits
+  const { rows: subs } = await query(
+    `SELECT s.tenant_id AS "tenantId" FROM billing_subscriptions s WHERE s.tier_id = $1 AND s.status = 'active'`,
+    [id],
+  )
+  let overLimit = 0
+  for (const sub of subs) {
+    if (overKeys({ limits }, await usageFor(sub.tenantId)).length) overLimit += 1
+  }
+  const change = describeTermsChange(
+    { price: tier.price, billingCycle: tier.billingCycle, limits: tier.limits },
+    { price: input.price ?? tier.price, billingCycle: input.billingCycle ?? tier.billingCycle, limits },
+  )
+  return { companies: subs.length, overLimit, changed: change.changed, label: change.label, lines: change.lines, kind: change.kind }
+}
