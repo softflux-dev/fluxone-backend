@@ -273,6 +273,64 @@ test('tier edit review: counts the companies on the tier and those already above
   assert.equal(r.changed, true)
 })
 
+// Flow 7: activate, deactivate and delete a tier, and the default tier.
+async function stdTier(name, price) {
+  const tier = await s.createTier({ name: `TEST ${name} ${stamp}`, price, billingCycle: 'monthly', limits: LIMITS }, ACTOR)
+  createdStandard.push(tier.id)
+  return tier
+}
+
+test('Flow 7.1: a tier with a current company cannot be deactivated', async () => {
+  const t = await newCompany('flow7 current')
+  const a = await stdTier('F7 current', 60)
+  await s.assignPlan(t, a.id, ACTOR)
+  await assert.rejects(s.setTierStatus(a.id, false, ACTOR), (e) => e.status === 409 && /used by 1 company/.test(e.message))
+  assert.equal((await query('SELECT status FROM billing_tiers WHERE id = $1', [a.id])).rows[0].status, 'active')
+})
+
+test('Flow 7.1: a company with only a scheduled change to the tier blocks its deactivation', async () => {
+  const t = await newCompany('flow7 scheduled')
+  const first = await stdTier('F7 first', 60)
+  const target = await stdTier('F7 target', 90)
+  await s.assignPlan(t, first.id, ACTOR)
+  await s.assignPlan(t, target.id, ACTOR) // next billing cycle: scheduled
+  await assert.rejects(s.setTierStatus(target.id, false, ACTOR), (e) => e.status === 409)
+})
+
+test('Flow 7.2 and 7.3: an unused tier deactivates, cannot take a company, and activates again', async () => {
+  const t = await newCompany('flow7 toggle')
+  const unused = await stdTier('F7 unused', 70)
+  await s.setTierStatus(unused.id, false, ACTOR)
+  assert.equal((await query('SELECT status FROM billing_tiers WHERE id = $1', [unused.id])).rows[0].status, 'inactive')
+  await assert.rejects(s.assignPlan(t, unused.id, ACTOR), (e) => e.status === 409)
+  await s.setTierStatus(unused.id, true, ACTOR)
+  assert.equal((await query('SELECT status FROM billing_tiers WHERE id = $1', [unused.id])).rows[0].status, 'active')
+  const audit = (await query(`SELECT action FROM billing_audit_log WHERE target_id = $1 ORDER BY created_at`, [unused.id])).rows.map((r) => r.action)
+  assert.deepEqual(audit.filter((a) => /activated|deactivated/.test(a)), ['Tier deactivated', 'Tier activated'])
+})
+
+test('Flow 7.4 and 7.5: a tier with history cannot be deleted; an unused tier can', async () => {
+  const t = await newCompany('flow7 delete')
+  const used = await stdTier('F7 used', 40)
+  await s.assignPlan(t, used.id, ACTOR)
+  await s.setTierStatus(used.id, false, ACTOR).catch(() => {})
+  await assert.rejects(s.deleteTier(used.id, ACTOR), (e) => e.status === 409)
+  const fresh = await stdTier('F7 fresh', 41)
+  await s.deleteTier(fresh.id, ACTOR)
+  assert.equal((await query('SELECT count(*)::int AS n FROM billing_tiers WHERE id = $1', [fresh.id])).rows[0].n, 0)
+  const log = (await query(`SELECT count(*)::int AS n FROM billing_audit_log WHERE action = 'Tier deleted' AND target_id = $1`, [fresh.id])).rows[0].n
+  assert.equal(log, 1, 'deletion is in the audit log')
+})
+
+test('Flow 7.6: the default tier cannot be deactivated or deleted, and an inactive tier cannot become default', async () => {
+  const def = (await query('SELECT id FROM billing_tiers WHERE is_default AND kind = \'standard\' LIMIT 1')).rows[0].id
+  await assert.rejects(s.setTierStatus(def, false, ACTOR), (e) => e.status === 409 && /default tier/.test(e.message))
+  await assert.rejects(s.deleteTier(def, ACTOR), (e) => e.status === 409)
+  const inactive = await stdTier('F7 inactive default', 45)
+  await s.setTierStatus(inactive.id, false, ACTOR)
+  await assert.rejects(s.setDefaultTier(inactive.id, ACTOR), (e) => e.status === 409)
+})
+
 test('over-limit detection: only keys above their numeric limit count (D27 to D28 helper)', () => {
   const plan = { limits: { maxBranches: { value: 2 }, maxCashiers: { unlimited: true }, maxProducts: { value: 5 } } }
   assert.deepEqual(overKeys(plan, { maxBranches: 3, maxCashiers: 99, maxProducts: 5 }), ['maxBranches'])

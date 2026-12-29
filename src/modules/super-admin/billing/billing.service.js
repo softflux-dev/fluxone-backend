@@ -125,12 +125,13 @@ export async function createTier(input, actor) {
   return withTransaction(async (client) => {
     await ensureUniqueStandardName(client, name)
     const { rows: def } = await client.query(`SELECT 1 FROM billing_tiers WHERE is_default LIMIT 1`)
-    // A default tier must always exist: the first standard tier becomes the default automatically.
+    // A default tier must always exist: when there is none, the new tier is made the default and must be Active.
     const makeDefault = def.length === 0
+    const status = makeDefault || input.status !== 'inactive' ? 'active' : 'inactive'
     const { rows } = await client.query(
       `INSERT INTO billing_tiers (name, kind, description, price, billing_cycle, limits, status, is_default)
        VALUES ($1, 'standard', $2, $3, $4, $5, $6, $7) RETURNING id`,
-      [name, String(input.description || '').trim(), price, billingCycle, limits, input.status === 'inactive' ? 'inactive' : 'active', makeDefault],
+      [name, String(input.description || '').trim(), price, billingCycle, limits, status, makeDefault],
     )
     const tier = await loadTier(client, rows[0].id)
     await audit(client, actor, 'Tier created', 'tier', tier.id, tier.name, null, tierSnapshot(tier))
@@ -279,15 +280,18 @@ export async function pendingTierChangeFor(tenantId) {
 
 export async function setTierStatus(id, active, actor) {
   return withTransaction(async (client) => {
+    // Same lock as assigning a plan, so a company cannot move onto the tier while it is being deactivated.
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext('billing:tier:' || $1))`, [id])
     const tier = await loadTier(client, id)
     if (!tier) throw httpError(404, 'Tier not found.')
     if (tier.kind !== 'standard') throw httpError(409, 'Custom and enterprise tiers are not activated or deactivated.')
     if (tier.status === (active ? 'active' : 'inactive')) return tier
     if (!active) {
+      // Rule A1: a company counts as on the tier if its current or scheduled subscription is on it.
+      if (tier.isDefault) throw httpError(409, 'This is the default tier. Make another tier the default first.')
       if (tier.companiesNow > 0) {
-        throw httpError(409, `This tier is used by ${tier.companiesNow} compan${tier.companiesNow === 1 ? 'y' : 'ies'} and cannot be deactivated.`)
+        throw httpError(409, `This tier is used by ${tier.companiesNow} compan${tier.companiesNow === 1 ? 'y' : 'ies'} and cannot be deactivated. Move these companies to another plan first.`)
       }
-      if (tier.isDefault) throw httpError(409, 'Make another tier the default before you deactivate this one.')
     }
     await client.query(`UPDATE billing_tiers SET status = $2, updated_at = now() WHERE id = $1`, [id, active ? 'active' : 'inactive'])
     const next = await loadTier(client, id)
@@ -313,8 +317,10 @@ export async function deleteTier(id, actor) {
   return withTransaction(async (client) => {
     const tier = await loadTier(client, id)
     if (!tier) throw httpError(404, 'Tier not found.')
-    if (tier.companiesEver > 0) throw httpError(409, 'This tier has company history and can only be deactivated.')
-    if (tier.isDefault) throw httpError(409, 'The default tier cannot be deleted.')
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext('billing:tier:' || $1))`, [id])
+    // Rule A5: a tier that any company has used (current, ended or scheduled subscription) cannot be deleted.
+    if (tier.companiesEver > 0) throw httpError(409, 'This tier has been used by companies and cannot be deleted.')
+    if (tier.isDefault) throw httpError(409, 'This is the default tier. Make another tier the default first.')
     await client.query(`DELETE FROM billing_tiers WHERE id = $1`, [id])
     await audit(client, actor, 'Tier deleted', 'tier', id, tier.name, tierSnapshot(tier), null)
     return { deleted: true }
@@ -519,6 +525,7 @@ async function assignPlanTx(tenantId, tierId, actor, { startsAt, immediate = fal
     await client.query(`SELECT pg_advisory_xact_lock(hashtext('billing:' || $1))`, [tenantId])
     await settleTx(client)
     const company = await loadCompany(client, tenantId)
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext('billing:tier:' || $1))`, [tierId])
     const tier = await loadTier(client, tierId)
     if (!tier) throw httpError(404, 'Tier not found.')
     if (tier.kind === 'standard' && tier.status !== 'active') throw httpError(409, 'This tier is inactive and cannot be assigned.')
