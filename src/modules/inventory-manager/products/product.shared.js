@@ -1,5 +1,13 @@
 import { normalizeImageUrl } from '../../../utils/uploadUrl.util.js'
 
+// All callers alias products as p. Cost is for one bundle, independent of stock.
+export const productPurchaseSql = `CASE WHEN p.type = 'bundle' THEN (
+  SELECT ROUND(COALESCE(SUM(component.purchase_price * bi.quantity), 0), 2)
+  FROM bundle_items bi
+  JOIN products component ON component.tenant_id = bi.tenant_id AND component.id = bi.item_id
+  WHERE bi.tenant_id = p.tenant_id AND bi.bundle_id = p.id
+) ELSE p.purchase_price END`
+
 export function httpError(status, message) {
   const error = new Error(message)
   error.status = status

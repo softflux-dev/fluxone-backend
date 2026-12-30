@@ -1373,7 +1373,7 @@ export async function createProduct(tenantId, payload) {
         sellingPrice = sellingFromPurchase(purchasePrice, profitPercent)
       }
 
-      purchasePrice = Math.round(Number(purchasePrice) || 0)
+      if (!isBundle) purchasePrice = Math.round(Number(purchasePrice) || 0)
       sellingPrice = Math.round(Number(sellingPrice) || 0)
       if (payload.type !== PRODUCT_TYPES.BUNDLE) {
         assertSellingGtePurchase(purchasePrice, sellingPrice, payload.name || 'Product')
@@ -1835,6 +1835,8 @@ export async function updateProduct(tenantId, id, payload, { branchId = null } =
       }
       // Ignore type on update so clients cannot mutate it via UPDATABLE_COLUMNS later
       if ('type' in payload) delete payload.type
+
+      if (existing.type === PRODUCT_TYPES.BUNDLE) delete payload.purchasePrice
 
       // Utilization-gated price: block purchase/sell changes while on-hand remains.
       if ('purchasePrice' in payload || 'sellingPrice' in payload) {

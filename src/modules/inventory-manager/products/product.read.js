@@ -1,7 +1,7 @@
 import { tenantQuery } from '../../../config/db.js'
 import { PRODUCT_TYPES } from '../../../config/constants.js'
 import { normalizeImageUrl } from '../../../utils/uploadUrl.util.js'
-import { branchClause } from './product.shared.js'
+import { branchClause, productPurchaseSql } from './product.shared.js'
 
 export async function listCategories(tenantId, { active = 'active', branchId = null } = {}) {
   const activeClause =
@@ -110,7 +110,7 @@ export async function listProducts(tenantId, filters = {}) {
         p.category_id AS "categoryId",
         p.subcategory_id AS "subcategoryId",
         p.branch_id AS "branchId",
-        p.purchase_price AS "purchasePrice",
+        ${productPurchaseSql} AS "purchasePrice",
         p.selling_price AS "sellingPrice",
         p.discount_percent AS "discountPercent",
         p.profit_percent AS "profitPercent",
@@ -264,7 +264,7 @@ export async function getProductDetail(tenantId, id, { branchId = null } = {}) {
         p.creation_batch_id AS "creationBatchId",
         p.variant_label AS "variantLabel",
         p.daily_price_change AS "dailyPriceChange",
-        p.purchase_price AS "purchasePrice",
+        ${productPurchaseSql} AS "purchasePrice",
         p.selling_price AS "sellingPrice",
         COALESCE(p.profit_percent, 0) AS "profitPercent",
         p.discount_percent AS "discountPercent",
@@ -319,6 +319,7 @@ export async function getProductDetail(tenantId, id, { branchId = null } = {}) {
         cp.display_id AS "display_id",
         cp.scale AS "itemScale",
         cp.quantity AS "itemStock",
+        cp.purchase_price AS "purchasePrice",
         cp.selling_price AS "sellingPrice",
         cp.variant_label AS "variantLabel",
         cp.image_url AS "imageUrl",
