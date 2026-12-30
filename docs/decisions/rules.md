@@ -113,6 +113,48 @@ The backend code cites decision numbers (D22, D34, R10 and so on). Those numbers
 | PT1 | Billing payment term is set in Billing settings (0 to 90 days, default 7). | Built |
 | PT2 | Immediate adjustment invoices: 48 hours (M3). | Built |
 
+## 11. Editing custom plans (Flow 8.6)
+
+| # | Rule | Status |
+|---|------|--------|
+| C1 | A custom plan, including an Enterprise License, is edited only in the Subscriptions module (Custom tiers tab). | Built (Super Admin) |
+| C2 | The B2B account's Subscription tab shows a banner for a custom plan: it can only be edited in the Subscriptions module, with a link to it. | Built (Super Admin) |
+
+## 12. Enterprise White-Label License (Flow 8)
+
+A one-time licence. Its fee is paid in named milestones. Each milestone is invoiced, reminded and tracked on its own.
+
+| # | Rule | Status |
+|---|------|--------|
+| E1 | A licence is one-time: no recurring invoices. | Built |
+| E2 | The licence fee is split into milestones. Each has a name and a price. One milestone means one invoice for the whole fee. | Built |
+| E3 | Milestone prices must add up exactly to the licence fee. Saving is refused until the remaining amount is 0. | Built |
+| E4 | Only the first milestone is invoiced at creation (Flow 8.1), or at the effective moment for an existing company (Flow 8.2). The due date is the payment term after issue. A due date later than the licence issue date is refused, with a message. | Built (creation; the effective-date option in E15 is pending) |
+| E5 | Other milestones are shown as scheduled, with no invoice. When a milestone is marked paid, the Super Admin is asked for the date the next milestone is sent to the Company Admin. The date cannot be in the past or after the licence issue date. If it is today the invoice is issued at once; otherwise the daily job issues it on that date. | Built |
+| E6 | When the next milestone is scheduled, its price can be edited and later milestones are rebalanced so the total equals the fee. The last milestone is the remainder and cannot be edited. Issued or paid milestones are never edited. | Built |
+| E7 | When the last milestone is paid, no prompt appears. The licence is Fully Paid and the Company Admin gets a confirmation. | Built (Fully Paid flag; the confirmation email is pending) |
+| E8 | The licence issue date is the end date by which the full amount must be cleared. It is chosen, with no default of "now", and must be after creation. | Built |
+| E9 | If the issue date is reached with a milestone unpaid or not yet issued, the licence is flagged "Payment incomplete at license issue date". The Super Admin gets an in-app alert and the Company Admin a reminder email. Nothing is blocked. | Pending |
+| E10 | A milestone that is not paid by its due date becomes Overdue, with the normal overdue reminders. A milestone that is not issued cannot be overdue. | Built (invoice rules apply per invoice) |
+| E11 | A cancelled milestone invoice does not count as paid. The milestones must be rebalanced to the fee. | Built |
+| E12 | Limits: six, each defaulting to Unlimited and settable to a number. They are enforced as plan limits. | Pending (currently always Unlimited) |
+| E13 | Branding (product name, logo, colour, domain), environment notes and delivery type (hosting or source code) are optional and stored. The provisioning status is removed. | Pending (provisioning removed from the spec; the UI and API still carry it) |
+| E14 | A contract PDF is uploaded when the licence is created (required). It is sent with the first milestone invoice. | Built (contract upload; email attachment) |
+| E17 | The signed copy of the contract is uploaded as a PDF when the first milestone is marked paid. The first milestone cannot be marked paid without it. | Built |
+| E18 | Contract and NDA templates with placeholders and versions in Billing settings (spec 8.5) are **not** part of the current build. Deferred. | Deferred |
+| E15 | For an existing company, "Effective from" is Next billing cycle, or Immediate, or a chosen future date and time with timezone. At that moment the current recurring subscription ends and its upcoming invoice is cancelled. Nothing already paid is refunded. | Pending (immediate only) |
+| E16 | Changing the licence fee never changes an issued invoice. Unissued milestones are rebalanced to the new fee. | Pending |
+
+**Open points (for discussion with Sir Kamran):**
+- E8: whether the licence is handed over only when fully paid, or on the issue date regardless.
+- E5: the next milestone date is taken as the date the invoice is sent, not the due date.
+- E13: whether branding shows in the Company Admin portal and the client login page, or is stored only for setup.
+- Whether the Company Admin signs or accepts the Contract and NDA, and whether a signed copy is stored.
+- Ending or replacing a licence (moving back to a standard tier): not covered, as there is no billing cycle for a one-time licence.
+- Whether provisioning waits for payment.
+
 ## Change log
 - 2026-12-29: first version, written from the meeting notes and the answers given since then.
 - 2026-12-29: Flow 7 (tier lifecycle, default tier) built and tested; A1 to A7 and D4 marked Built.
+- 2026-12-29: Section 11 (custom plan editing banner, C1 and C2) added. Section 12 (Flow 8 enterprise licence) added as the agreed spec; its milestone, limit, document and effective-date rules are Pending.
+- 2026-12-30: Milestones built (E2 to E8, E10, E11, E16): creation with milestones, first invoice at creation, mark paid, next send date with rebalance, daily issue, cancel unlinks, fully paid and incomplete flags. Contract PDF upload and signed copy built (E14, E17). Contract and NDA templates (E18) deferred. Provisioning status removed from the screens (the column stays in the database until a later migration drops it). Still pending: limits (E12), the effective-date option for existing companies (E15), and branding on the Company Admin side.

@@ -1,6 +1,7 @@
 // Subscriptions and billing invoices (spec v1.0). Rules come from FluxOne-Desktop/docs/decisions/rules.md.
 import { query, withTransaction } from '../../../config/db.js'
 import { queueNotice, dispatchPending } from './billing.notify.js'
+import { parseLicensePdf, storeLicenseFile, licenseFileMeta, licenseFileContent } from './billing.files.js'
 import { applyCredit, changeAmounts } from './billing.pricing.js'
 import { resetOverLimitClock, OVER_LIMIT_HOURS, usageFor, overKeys, USAGE_LABELS } from './billing.usage.js'
 import { enforceOverLimit, goLive, goLiveForInvoice, liftSystemBlocks } from './billing.planblock.js'
@@ -75,7 +76,8 @@ const TIER_SELECT = `
   SELECT
     t.id, t.name, t.kind, t.tenant_id AS "tenantId", t.description,
     t.price::float8 AS price, t.billing_cycle AS "billingCycle", t.limits, t.status,
-    t.is_default AS "isDefault", t.white_label AS "whiteLabel", t.provisioning_status AS "provisioningStatus",
+    t.is_default AS "isDefault", t.white_label AS "whiteLabel",
+    t.license_issue_date::text AS "licenseIssueDate", t.delivery_type AS "deliveryType",
     tn.name AS "companyName", tn.display_id AS "companyRef",
     (SELECT count(*)::int FROM billing_subscriptions s WHERE s.tier_id = t.id AND s.status IN ('active', 'scheduled')) AS "companiesNow",
     (SELECT count(*)::int FROM billing_subscriptions s WHERE s.tier_id = t.id) AS "companiesEver",
@@ -364,11 +366,8 @@ async function nextBillingDate(client, sub) {
 async function startInvoices(client, sub, tier, startsAt, actor) {
   const type = tier.kind === 'standard' ? 'subscription' : tier.kind
   if (tier.kind === 'enterprise') {
-    const row = await insertInvoice(client, {
-      sub, tier, type, amount: tier.price, issueDate: startsAt, dueDate: addDays(startsAt, await paymentTerm(client)),
-      periodStart: null, periodEnd: null, status: 'unpaid', items: [{ description: tier.name, amount: tier.price }],
-    })
-    return row.id
+    // Only the first milestone is invoiced when the licence starts (Flow 8.1 and 8.2).
+    return issueNextMilestone(client, sub, tier, startsAt)
   }
   // A free plan (standard or custom) gets its own PKR 0 invoice, recorded as Paid (Flow 1 step 7).
   if (tier.price <= 0) {
@@ -651,6 +650,41 @@ async function assignInTx(client, tenantId, tier, actor) {
   await audit(client, actor, 'Custom plan assigned', 'company', tenantId, tier.name, current ? { tier: current.tierName } : null, { tier: tier.name })
 }
 
+// ---- Enterprise White-Label License (Flow 8) ----------------------------------------------
+// The fee is split into named milestones. Each milestone is invoiced on its own.
+// Money is compared in whole paisa so that the milestones add up exactly to the fee.
+
+const toPaisa = (x) => Math.round(Number(x) * 100)
+const isWholePaisa = (x) => Math.abs(Number(x) * 100 - toPaisa(x)) < 1e-6
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/
+const UNLIMITED_ALL = () => Object.fromEntries(LIMIT_KEYS.map((key) => [key, { unlimited: true }]))
+
+// Checks the milestone list against the fee. With no milestones, the whole fee is one milestone.
+export function normalizeMilestones(input, fee) {
+  if (!isWholePaisa(fee)) throw httpError(422, 'The licence fee can have at most 2 decimal places.')
+  const list = Array.isArray(input) && input.length ? input : [{ name: 'Licence fee', amount: fee, note: '' }]
+  const out = list.map((m, i) => {
+    const name = String(m?.name || '').trim()
+    if (!name) throw httpError(422, `Name milestone ${i + 1}.`)
+    const amount = Number(m?.amount)
+    if (!(amount > 0)) throw httpError(422, `Enter an amount greater than 0 for "${name}".`)
+    if (!isWholePaisa(amount)) throw httpError(422, `The amount for "${name}" can have at most 2 decimal places.`)
+    return { seq: i + 1, name, amount, note: String(m?.note || '').trim() }
+  })
+  const total = out.reduce((sum, m) => sum + toPaisa(m.amount), 0)
+  if (total !== toPaisa(fee)) {
+    throw httpError(422, `The milestones add up to ${(total / 100).toFixed(2)}. They must equal the licence fee of ${Number(fee).toFixed(2)}.`)
+  }
+  return out
+}
+
+// Refused if the first payment is due after the licence issue date (Flow 8.4).
+function checkDueWithinIssueDate(dueDate, licenseIssueDate) {
+  if (licenseIssueDate && dueDate > licenseIssueDate) {
+    throw httpError(422, 'The payment term puts the due date after the licence issue date. Set an earlier due date or a later licence issue date.')
+  }
+}
+
 async function createEnterpriseLicenseTx(tenantId, input, actor) {
   const fee = Number(input.fee)
   if (!(fee > 0)) throw httpError(422, 'Enter a fee greater than 0.')
@@ -658,8 +692,14 @@ async function createEnterpriseLicenseTx(tenantId, input, actor) {
   if (!licenseName) throw httpError(422, 'Enter a license name.')
   const productName = String(input.productName || '').trim()
   if (!productName) throw httpError(422, 'Enter the white-label product name.')
-  const issuedAt = input.issuedAt ? new Date(input.issuedAt) : new Date()
-  if (Number.isNaN(issuedAt.getTime())) throw httpError(422, 'Choose the issue date and time.')
+  const today = isoDate(new Date())
+  const licenseIssueDate = String(input.licenseIssueDate || '')
+  if (!DATE_RE.test(licenseIssueDate)) throw httpError(422, 'Choose the licence issue date.')
+  if (licenseIssueDate <= today) throw httpError(422, 'The licence issue date must be after today.')
+  const deliveryType = ['hosting', 'source_code'].includes(input.deliveryType) ? input.deliveryType : null
+  const milestones = normalizeMilestones(input.milestones, fee)
+  // The contract PDF is sent with the first milestone invoice (Flow 8.1).
+  const contract = parseLicensePdf(input.contractPdf, 'contract')
   const whiteLabel = {
     productName,
     domain: String(input.domain || '').trim(),
@@ -667,30 +707,206 @@ async function createEnterpriseLicenseTx(tenantId, input, actor) {
     environmentNotes: String(input.environmentNotes || '').trim(),
     logoUrl: input.logoUrl || null,
   }
-  const provisioning = ['Not started', 'In progress', 'Live'].includes(input.provisioning) ? input.provisioning : 'Not started'
-  // Enterprise limits are always Unlimited (spec 4.2). Their editing is pending (P13).
-  const limits = Object.fromEntries(LIMIT_KEYS.map((key) => [key, { unlimited: true }]))
+  // Limits default to Unlimited. A licence can also be given numeric limits (Flow 8.1).
+  const limits = input.limits ? normalizeLimits(input.limits) : UNLIMITED_ALL()
   return withTransaction(async (client) => {
     await client.query(`SELECT pg_advisory_xact_lock(hashtext('billing:' || $1))`, [tenantId])
     const company = await loadCompany(client, tenantId)
     const { rows } = await client.query(
-      `INSERT INTO billing_tiers (name, kind, tenant_id, description, price, billing_cycle, limits, status, white_label, provisioning_status)
-       VALUES ($1, 'enterprise', $2, $3, $4, 'one_time', $5, 'active', $6, $7) RETURNING id`,
-      [licenseName, tenantId, whiteLabel.environmentNotes, fee, limits, whiteLabel, provisioning],
+      `INSERT INTO billing_tiers (name, kind, tenant_id, description, price, billing_cycle, limits, status, white_label, license_issue_date, delivery_type)
+       VALUES ($1, 'enterprise', $2, $3, $4, 'one_time', $5, 'active', $6, $7::date, $8) RETURNING id`,
+      [licenseName, tenantId, whiteLabel.environmentNotes, fee, limits, whiteLabel, licenseIssueDate, deliveryType],
     )
-    const tier = await loadTier(client, rows[0].id)
+    const tierId = rows[0].id
+    await storeLicenseFile(client, { tierId, tenantId, kind: 'contract', file: contract, actor })
+    for (const m of milestones) {
+      await client.query(
+        `INSERT INTO billing_license_milestones (tier_id, tenant_id, seq, name, amount, note) VALUES ($1, $2, $3, $4, $5, $6)`,
+        [tierId, tenantId, m.seq, m.name, m.amount, m.note],
+      )
+    }
+    const tier = await loadTier(client, tierId)
     const current = await currentSubscription(client, tenantId)
     if (current) {
       await client.query(`UPDATE billing_subscriptions SET status = 'ended', ends_at = now() WHERE id = $1`, [current.id])
       await client.query(`UPDATE billing_invoices SET status = 'cancelled', reason = 'Plan changed' WHERE subscription_id = $1 AND status = 'upcoming'`, [current.id])
     }
-    const sub = await activate(client, tenantId, tier, issuedAt.toISOString(), 'active', actor)
-    const invoiceId = await startInvoices(client, { ...sub, tenantId }, tier, isoDate(issuedAt), actor)
-    await markLiveOrPending(client, { ...sub, tenantId }, invoiceId, issuedAt.toISOString())
-    await queueNotice(client, { tenantId, key: `plan:${sub.id}`, template: 'plan_changed', vars: { plan: tier.name, effectiveOn: isoDate(issuedAt) } })
-    await audit(client, actor, 'Enterprise license created', 'tier', tier.id, `${licenseName} (${company.name})`, null, { price: fee, provisioning })
+    const now = new Date().toISOString()
+    const sub = await activate(client, tenantId, tier, now, 'active', actor)
+    const invoiceId = await startInvoices(client, { ...sub, tenantId }, tier, today, actor)
+    await markLiveOrPending(client, { ...sub, tenantId }, invoiceId, now)
+    await queueNotice(client, { tenantId, key: `plan:${sub.id}`, template: 'plan_changed', vars: { plan: tier.name, effectiveOn: today } })
+    await audit(client, actor, 'Enterprise license created', 'tier', tier.id, `${licenseName} (${company.name})`, null,
+      { price: fee, licenseIssueDate, milestones: milestones.map((m) => ({ name: m.name, amount: m.amount })), deliveryType })
     return tier
   })
+}
+
+// Issues the milestone's invoice. The due date is the payment term after issue, and must not pass the licence issue date.
+async function issueMilestone(client, { tenantId, subId }, tier, milestone, issueDate) {
+  const dueDate = addDays(issueDate, await paymentTerm(client))
+  checkDueWithinIssueDate(dueDate, tier.licenseIssueDate)
+  const row = await insertInvoice(client, {
+    sub: { id: subId, tenantId }, tier, type: 'enterprise', amount: milestone.amount, issueDate, dueDate,
+    periodStart: null, periodEnd: null, status: 'unpaid',
+    items: [{ description: `${tier.name}: ${milestone.name}`, amount: milestone.amount }],
+  })
+  await client.query(`UPDATE billing_license_milestones SET invoice_id = $2, updated_at = now() WHERE id = $1`, [milestone.id, row.id])
+  return row.id
+}
+
+// Called when a licence starts: only the first milestone is invoiced now. The rest wait for a send date.
+async function issueNextMilestone(client, sub, tier, startsAt) {
+  const { rows } = await client.query(
+    `SELECT id, name, amount::float8 AS amount FROM billing_license_milestones WHERE tier_id = $1 AND invoice_id IS NULL ORDER BY seq LIMIT 1`,
+    [tier.id],
+  )
+  if (!rows[0]) return null
+  return issueMilestone(client, { tenantId: sub.tenantId, subId: sub.id }, tier, rows[0], startsAt)
+}
+
+// Daily job: milestones whose send date has come are invoiced on that date.
+async function issueScheduledMilestones(client, today) {
+  const { rows } = await client.query(
+    `SELECT m.id, m.tier_id AS "tierId", m.tenant_id AS "tenantId", m.name, m.amount::float8 AS amount, m.send_on::text AS "sendOn"
+     FROM billing_license_milestones m
+     WHERE m.invoice_id IS NULL AND m.send_on IS NOT NULL AND m.send_on <= $1::date
+     ORDER BY m.send_on, m.seq`,
+    [today],
+  )
+  for (const m of rows) {
+    const sub = await currentSubscription(client, m.tenantId)
+    if (!sub) continue
+    const tier = await loadTier(client, m.tierId)
+    await issueMilestone(client, { tenantId: m.tenantId, subId: sub.id }, tier, m, m.sendOn)
+  }
+}
+
+// Progress of a licence: each milestone's status, paid count, and whether it is fully paid.
+// A milestone is 'scheduled' until it is issued; after that it takes its invoice's status.
+export async function licenseSummary(db, tierId) {
+  const { rows: [tier] } = await db.query(
+    `SELECT id, name, price::float8 AS fee, license_issue_date::text AS "issueDate", delivery_type AS "deliveryType", white_label AS "whiteLabel"
+     FROM billing_tiers WHERE id = $1`,
+    [tierId],
+  )
+  if (!tier) return null
+  const { rows } = await db.query(
+    `SELECT m.id, m.seq, m.name, m.amount::float8 AS amount, m.note, m.send_on::text AS "sendOn", m.invoice_id AS "invoiceId",
+            i.status AS "invoiceStatus", i.display_id AS "invoiceDisplayId", i.due_date::text AS "dueDate", i.paid_at::text AS "paidAt"
+     FROM billing_license_milestones m LEFT JOIN billing_invoices i ON i.id = m.invoice_id
+     WHERE m.tier_id = $1 ORDER BY m.seq`,
+    [tierId],
+  )
+  const milestones = rows.map((m) => ({ ...m, status: m.invoiceId ? m.invoiceStatus : 'scheduled' }))
+  const paidCount = milestones.filter((m) => m.status === 'paid').length
+  const fullyPaid = milestones.length > 0 && paidCount === milestones.length
+  const today = isoDate(new Date())
+  const files = await licenseFileMeta(db, tier.id)
+  return {
+    tierId: tier.id, name: tier.name, fee: tier.fee, issueDate: tier.issueDate, deliveryType: tier.deliveryType,
+    whiteLabel: tier.whiteLabel, milestones, paidCount, total: milestones.length, fullyPaid, files,
+    incompleteAtIssueDate: Boolean(tier.issueDate && tier.issueDate < today && !fullyPaid),
+  }
+}
+
+// After a milestone invoice is paid: says which milestone comes next and whether the Super Admin must give its send date.
+async function nextMilestoneAfterPayment(client, invoiceId) {
+  const { rows: [m] } = await client.query(`SELECT tier_id AS "tierId" FROM billing_license_milestones WHERE invoice_id = $1`, [invoiceId])
+  if (!m) return null
+  const summary = await licenseSummary(client, m.tierId)
+  const next = summary.milestones.find((x) => x.status === 'scheduled') || null
+  return { ...summary, nextMilestone: next, needsNextDate: Boolean(next && !next.sendOn) }
+}
+
+// Super Admin sets the send date of the next milestone, and may rebalance the unissued milestone prices.
+// Later milestones absorb the change: the list must add up to the fee. The last milestone cannot be edited.
+async function scheduleMilestoneTx(id, input, actor) {
+  const { rows: [head] } = await query(`SELECT tenant_id AS "tenantId" FROM billing_license_milestones WHERE id = $1`, [id])
+  if (!head) throw httpError(404, 'Milestone not found.')
+  return withTransaction(async (client) => {
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext('billing:' || $1))`, [head.tenantId])
+    const { rows: all } = await client.query(
+      `SELECT m.id, m.seq, m.name, m.amount::float8 AS amount, m.note, m.invoice_id AS "invoiceId", m.tier_id AS "tierId"
+       FROM billing_license_milestones m WHERE m.tier_id = (SELECT tier_id FROM billing_license_milestones WHERE id = $1) ORDER BY m.seq`,
+      [id],
+    )
+    const m = all.find((x) => x.id === id)
+    const tier = await loadTier(client, m.tierId)
+    if (!tier || tier.kind !== 'enterprise') throw httpError(409, 'Only an enterprise licence has milestones.')
+    if (m.invoiceId) throw httpError(409, 'This milestone is already issued. Issued milestones cannot be changed.')
+    const earlierUnpaid = await client.query(
+      `SELECT count(*)::int AS n FROM billing_license_milestones x LEFT JOIN billing_invoices i ON i.id = x.invoice_id
+       WHERE x.tier_id = $1 AND x.seq < $2 AND COALESCE(i.status, '') <> 'paid'`,
+      [m.tierId, m.seq],
+    )
+    if (earlierUnpaid.rows[0].n > 0) throw httpError(409, 'The previous milestone must be paid before this one is scheduled.')
+
+    const today = isoDate(new Date())
+    const sendOn = String(input.sendOn || '')
+    if (!DATE_RE.test(sendOn)) throw httpError(422, 'Choose the date to send this milestone.')
+    if (sendOn < today) throw httpError(422, 'The date cannot be in the past.')
+    if (tier.licenseIssueDate && sendOn > tier.licenseIssueDate) throw httpError(422, 'The date cannot be after the licence issue date.')
+
+    // Rebalance: the new prices apply to unissued milestones other than the last. The last milestone is the remainder,
+    // so it is worked out from the fee and cannot be typed in.
+    const changes = Array.isArray(input.amounts) ? input.amounts : []
+    const last = all[all.length - 1]
+    const amountOf = new Map(all.map((x) => [x.id, x.amount]))
+    for (const c of changes) {
+      const row = all.find((x) => x.id === c.id)
+      if (!row) throw httpError(422, 'A milestone in the list does not belong to this licence.')
+      if (row.id === last.id) throw httpError(422, 'The last milestone is the remaining amount and cannot be changed.')
+      if (row.invoiceId) throw httpError(409, `"${row.name}" is already issued and cannot be changed.`)
+      const amount = Number(c.amount)
+      if (!(amount > 0) || !isWholePaisa(amount)) throw httpError(422, `Enter a valid amount for "${row.name}".`)
+      amountOf.set(row.id, amount)
+    }
+    const others = all.slice(0, -1).reduce((sum, x) => sum + toPaisa(amountOf.get(x.id)), 0)
+    const remainder = toPaisa(tier.price) - others
+    if (last.invoiceId && remainder !== toPaisa(last.amount)) {
+      throw httpError(409, `"${last.name}" is already issued. The other milestones must add up to the rest of the fee.`)
+    }
+    if (remainder <= 0) {
+      throw httpError(422, `The other milestones add up to ${(others / 100).toFixed(2)}, which leaves nothing for "${last.name}" out of the licence fee of ${Number(tier.price).toFixed(2)}.`)
+    }
+    amountOf.set(last.id, remainder / 100)
+    for (const [mid, amount] of amountOf) {
+      if (mid !== m.id && amount === all.find((x) => x.id === mid).amount) continue
+      await client.query(`UPDATE billing_license_milestones SET amount = $2, updated_at = now() WHERE id = $1`, [mid, amount])
+    }
+    if (typeof input.note === 'string') {
+      await client.query(`UPDATE billing_license_milestones SET note = $2, updated_at = now() WHERE id = $1`, [id, input.note.trim()])
+    }
+    await client.query(`UPDATE billing_license_milestones SET send_on = $2::date, updated_at = now() WHERE id = $1`, [id, sendOn])
+    const dueDate = addDays(sendOn, await paymentTerm(client))
+    checkDueWithinIssueDate(dueDate, tier.licenseIssueDate)
+
+    if (sendOn === today) {
+      const sub = await currentSubscription(client, head.tenantId)
+      if (sub) {
+        const fresh = { id, name: m.name, amount: amountOf.get(id) }
+        await issueMilestone(client, { tenantId: head.tenantId, subId: sub.id }, tier, fresh, today)
+      }
+    }
+    await audit(client, actor, 'Milestone scheduled', 'tier', tier.id, `${m.name} (${tier.name})`, null, { sendOn, amounts: Object.fromEntries(amountOf) })
+    return licenseSummary(client, tier.id)
+  })
+}
+
+// Every enterprise licence with its milestone progress, for the Invoices module.
+export async function listLicenses() {
+  const { rows } = await query(
+    `SELECT t.id, tn.name AS "companyName", tn.display_id AS "companyRef", t.status
+     FROM billing_tiers t LEFT JOIN tenants tn ON tn.id = t.tenant_id
+     WHERE t.kind = 'enterprise' ORDER BY t.created_at DESC`,
+  )
+  const out = []
+  for (const r of rows) {
+    const summary = await licenseSummary({ query }, r.id)
+    out.push({ ...summary, companyName: r.companyName, companyRef: r.companyRef, status: r.status })
+  }
+  return out
 }
 
 // Company's plan view for the Subscription tab.
@@ -720,9 +936,11 @@ export async function companyPlan(tenantId) {
      FROM billing_invoices WHERE tenant_id = $1 AND status = 'upcoming' ORDER BY issue_date LIMIT 1`,
     [tenantId],
   )
+  const license = current[0]?.tierKind === 'enterprise' ? await licenseSummary({ query }, current[0].tierId) : null
   return {
     company,
     current: current[0] || null,
+    license,
     scheduled: scheduled[0] || null,
     upcomingInvoice: upcoming[0] || null,
     pendingTierChange: await pendingTierChangeFor(tenantId),
@@ -783,6 +1001,20 @@ async function markPaidTx(id, input, actor) {
   return withTransaction(async (client) => {
     const inv = await lockInvoice(client, id)
     if (!['unpaid', 'overdue'].includes(inv.status)) throw httpError(409, 'Only an Unpaid or Overdue invoice can be marked as paid.')
+    // The first milestone of a licence needs the signed copy of the contract (Flow 8.3).
+    const { rows: [firstOf] } = await client.query(
+      `SELECT m.tier_id AS "tierId", m.tenant_id AS "tenantId" FROM billing_license_milestones m WHERE m.invoice_id = $1 AND m.seq = 1`,
+      [id],
+    )
+    if (firstOf) {
+      if (input.signedCopy) {
+        const signed = parseLicensePdf(input.signedCopy, 'signed copy of the contract')
+        await storeLicenseFile(client, { tierId: firstOf.tierId, tenantId: firstOf.tenantId, kind: 'signed', file: signed, actor })
+      } else {
+        const existing = await licenseFileContent(client, firstOf.tierId, 'signed')
+        if (!existing) throw httpError(422, 'Upload the signed copy of the contract before marking the first milestone as paid.')
+      }
+    }
     const reference = String(input.reference || '').trim() || null
     await client.query(
       `UPDATE billing_invoices SET status = 'paid', paid_at = $2::date, payment_method = $3, payment_reference = $4 WHERE id = $1`,
@@ -791,7 +1023,9 @@ async function markPaidTx(id, input, actor) {
     await goLiveForInvoice(client, id, new Date())
     await queueNotice(client, { tenantId: inv.tenant_id, invoiceId: id, key: `paid:${id}`, template: 'paid', vars: { invoiceId: inv.display_id, amount: inv.price, paidDate } })
     await audit(client, actor, 'Invoice marked paid', 'invoice', id, inv.display_id, { status: inv.status }, { status: 'paid', method, paidDate, reference })
-    return { id, status: 'paid' }
+    const license = await nextMilestoneAfterPayment(client, id)
+    if (license?.fullyPaid) await audit(client, actor, 'Licence fully paid', 'tier', license.tierId, license.name, null, { fee: license.fee })
+    return { id, status: 'paid', license }
   })
 }
 
@@ -820,6 +1054,8 @@ async function cancelInvoiceTx(id, input, actor) {
     if (inv.status === 'paid') throw httpError(409, 'A paid invoice cannot be cancelled.')
     if (inv.status === 'cancelled') throw httpError(409, 'This invoice is already cancelled.')
     await client.query(`UPDATE billing_invoices SET status = 'cancelled', reason = $2 WHERE id = $1`, [id, reason])
+    // A cancelled milestone goes back to unissued. It does not count as paid, and the milestones must be rebalanced.
+    await client.query(`UPDATE billing_license_milestones SET invoice_id = NULL, send_on = NULL, updated_at = now() WHERE invoice_id = $1`, [id])
     await queueNotice(client, { tenantId: inv.tenant_id, invoiceId: id, key: `cancelled:${id}`, template: 'cancelled', vars: { invoiceId: inv.display_id, amount: inv.price, reason } })
     await audit(client, actor, 'Invoice cancelled', 'invoice', id, inv.display_id, { status: inv.status }, { status: 'cancelled', reason })
     return { id, status: 'cancelled' }
@@ -957,6 +1193,8 @@ async function settleTx(client, now = new Date()) {
     const tier = await loadTier(client, subs[0].tierId)
     await createUpcoming(client, subs[0], tier, addDays(inv.periodEnd, 1))
   }
+  // 2b. Enterprise milestones whose send date has come are invoiced (Flow 8.3).
+  await issueScheduledMilestones(client, today)
   // 3. Unpaid invoices past their due date become Overdue.
   await client.query(`UPDATE billing_invoices SET status = 'overdue' WHERE status = 'unpaid' AND due_date < $1::date`, [today])
 
@@ -1056,6 +1294,7 @@ export const updateTier = withEmails(updateTierTx)
 export const assignPlan = withEmails(assignPlanTx)
 export const createCustomTier = withEmails(createCustomTierTx)
 export const createEnterpriseLicense = withEmails(createEnterpriseLicenseTx)
+export const scheduleMilestone = withEmails(scheduleMilestoneTx)
 export const markPaid = withEmails(markPaidTx)
 export const markUnpaid = withEmails(markUnpaidTx)
 export const cancelInvoice = withEmails(cancelInvoiceTx)

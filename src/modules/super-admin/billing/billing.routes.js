@@ -1,5 +1,7 @@
 import { Router } from 'express'
 import { asyncHandler } from '../../../middlewares/error.middleware.js'
+import { query } from '../../../config/db.js'
+import { licenseFileContent } from './billing.files.js'
 import { success, fail } from '../../../utils/response.util.js'
 import * as m from '../superAdmin.model.js'
 import * as s from './billing.service.js'
@@ -53,6 +55,17 @@ router.post('/companies/:companyId/custom-tier', wrapped(async (req) =>
   s.createCustomTier(await tenantIdOf(req), req.body, await actorOf(req))))
 router.post('/companies/:companyId/enterprise', wrapped(async (req) =>
   s.createEnterpriseLicense(await tenantIdOf(req), req.body, await actorOf(req))))
+// Enterprise milestones: set the send date of the next milestone, with optional rebalanced prices (Flow 8.3).
+router.post('/milestones/:id/schedule', wrapped(async (req) => s.scheduleMilestone(req.params.id, req.body, await actorOf(req))))
+// Enterprise licences: the list for the Invoices module, and the contract or signed copy PDF.
+router.get('/licenses', wrapped(() => s.listLicenses()))
+router.get('/licenses/:tierId/files/:kind', asyncHandler(async (req, res) => {
+  if (!['contract', 'signed'].includes(req.params.kind)) return res.status(404).end()
+  const file = await licenseFileContent({ query }, req.params.tierId, req.params.kind)
+  if (!file) return res.status(404).end()
+  res.set({ 'Content-Type': 'application/pdf', 'Content-Disposition': `attachment; filename="${file.fileName.replace(/"/g, '')}"` })
+  return res.send(file.content)
+}))
 
 // Invoices
 router.get('/invoices', wrapped((req) => s.listInvoices(req.query)))
