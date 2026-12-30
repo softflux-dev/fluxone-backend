@@ -266,20 +266,30 @@ async function applyTierEdit(client, tier, actor) {
 
 // The change a company has waiting for its next billing cycle, or null. Used for the Company Admin banner and the Super Admin views.
 export async function pendingTierChangeFor(tenantId) {
-  const { rows: [r] } = await query(
-    `SELECT t.name AS plan, t.price::float8 AS "newPrice", t.billing_cycle AS "newCycle", t.limits AS "newLimits",
+  return (await pendingTierChangesFor([tenantId]))[tenantId] || null
+}
+
+// The same for many companies in one query. Returns { [tenantId]: change } for companies with a change waiting.
+export async function pendingTierChangesFor(tenantIds) {
+  const ids = [...new Set(tenantIds)]
+  if (!ids.length) return {}
+  const { rows } = await query(
+    `SELECT s.tenant_id AS "tenantId", t.name AS plan, t.price::float8 AS "newPrice", t.billing_cycle AS "newCycle", t.limits AS "newLimits",
             s.price_snapshot::float8 AS price, s.billing_cycle_snapshot AS "billingCycle", s.limits_snapshot AS limits,
             s.terms_effective_on::text AS "effectiveOn"
      FROM billing_subscriptions s JOIN billing_tiers t ON t.id = s.tier_id
-     WHERE s.tenant_id = $1 AND s.status = 'active'`,
-    [tenantId],
+     WHERE s.tenant_id = ANY($1::uuid[]) AND s.status = 'active' AND s.terms_effective_on IS NOT NULL`,
+    [ids],
   )
-  if (!r || !r.effectiveOn) return null
-  const change = describeTermsChange(
-    { price: r.price, billingCycle: r.billingCycle, limits: r.limits },
-    { price: r.newPrice, billingCycle: r.newCycle, limits: r.newLimits },
-  )
-  return change.changed ? { plan: r.plan, effectiveOn: r.effectiveOn, ...change } : null
+  const out = {}
+  for (const r of rows) {
+    const change = describeTermsChange(
+      { price: r.price, billingCycle: r.billingCycle, limits: r.limits },
+      { price: r.newPrice, billingCycle: r.newCycle, limits: r.newLimits },
+    )
+    if (change.changed) out[r.tenantId] = { plan: r.plan, effectiveOn: r.effectiveOn, ...change }
+  }
+  return out
 }
 
 export async function setTierStatus(id, active, actor) {
@@ -319,9 +329,12 @@ export async function setDefaultTier(id, actor) {
 
 export async function deleteTier(id, actor) {
   return withTransaction(async (client) => {
+    // Lock first, then read: an assignment to this tier cannot start between the checks below and the delete.
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext('billing:tier:' || $1))`, [id])
     const tier = await loadTier(client, id)
     if (!tier) throw httpError(404, 'Tier not found.')
-    await client.query(`SELECT pg_advisory_xact_lock(hashtext('billing:tier:' || $1))`, [id])
+    // Only standard tiers are deleted from the Subscriptions screen. Custom and enterprise tiers belong to one company.
+    if (tier.kind !== 'standard') throw httpError(409, 'Only a standard tier can be deleted. Custom and enterprise tiers belong to one company.')
     // Rule A5: a tier that any company has used (current, ended or scheduled subscription) cannot be deleted.
     if (tier.companiesEver > 0) throw httpError(409, 'This tier has been used by companies and cannot be deleted.')
     if (tier.isDefault) throw httpError(409, 'This is the default tier. Make another tier the default first.')
@@ -960,7 +973,7 @@ const INVOICE_SELECT = `
 `
 
 export async function listInvoices(filters = {}) {
-  await settleBilling()
+  settleSoon()
   const page = Math.max(1, Number(filters.page) || 1)
   const limit = filters.all ? 1000 : 10
   const params = [filters.status || null, filters.type || null, filters.q?.trim() || null, filters.from || null, filters.to || null]
@@ -981,16 +994,28 @@ export async function listInvoices(filters = {}) {
   return { items: rows, total, page, pageSize: limit }
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+// Accepts the internal id (uuid) or the display id (for example TEM-BIL-00020). Anything else is a 404, never a 500.
 export async function getInvoice(id) {
-  await settleBilling()
-  const { rows } = await query(`${INVOICE_SELECT} WHERE i.id = $1`, [id])
+  settleSoon()
+  const key = String(id || '')
+  const { rows } = UUID_RE.test(key)
+    ? await query(`${INVOICE_SELECT} WHERE i.id = $1`, [key])
+    : await query(`${INVOICE_SELECT} WHERE i.display_id = $1`, [key])
   if (!rows[0]) throw httpError(404, 'Invoice not found.')
   const { rows: history } = await query(
     `SELECT action, old_value AS "oldValue", new_value AS "newValue", actor, created_at AS "createdAt"
      FROM billing_audit_log WHERE target_type = 'invoice' AND target_id = $1 ORDER BY created_at DESC`,
-    [id],
+    [rows[0].id],
   )
-  return { ...rows[0], history }
+  // Emails sent for this invoice, newest first. "sent" and "stubbed" are shown; a failed send says why.
+  const { rows: emails } = await query(
+    `SELECT template, status, recipient, error, COALESCE(sent_at, created_at) AS "sentAt"
+     FROM billing_notifications WHERE invoice_id = $1 AND status <> 'pending' ORDER BY COALESCE(sent_at, created_at) DESC`,
+    [rows[0].id],
+  )
+  return { ...rows[0], history, emails }
 }
 
 async function markPaidTx(id, input, actor) {
@@ -1243,7 +1268,8 @@ export async function getSettings() {
     `SELECT currency, payment_term_days AS "paymentTermDays", support_email AS "supportEmail", support_phone AS "supportPhone"
      FROM billing_settings WHERE id = 1`,
   )
-  return rows[0]
+  // A missing settings row must not break invoices or the PDF: fall back to the defaults.
+  return rows[0] || { currency: 'PKR', paymentTermDays: TERM_DEFAULT, supportEmail: '', supportPhone: '' }
 }
 
 export async function updateSettings(input, actor) {
@@ -1301,6 +1327,20 @@ export const cancelInvoice = withEmails(cancelInvoiceTx)
 export const createManualInvoice = withEmails(createManualInvoiceTx)
 export const settleBilling = withEmails(settleBillingTx)
 
+// Reads do not wait for the settle pass: it covers every company and holds a global lock, so awaiting it
+// on each list read made the Super Admin pages wait. It runs in the background at most once a minute.
+// The 5-minute job runs it too, so the stored state stays current.
+const SETTLE_EVERY_MS = 60 * 1000
+let lastSettleStarted = 0
+export function settleSoon() {
+  // Not during `node --test` runs: each test controls its own companies, and a background pass could write
+  // notices for a company that the test has already removed.
+  if (process.env.NODE_TEST_CONTEXT) return
+  if (Date.now() - lastSettleStarted < SETTLE_EVERY_MS) return
+  lastSettleStarted = Date.now()
+  settleBilling().catch((err) => console.error('[billing] background settle failed:', err.message))
+}
+
 // Starts the status and reminder job: once at boot, then hourly. Reads also run it, so it stays current.
 // Cancels a scheduled plan change before it takes effect (D35). The current plan continues.
 export async function cancelScheduled(tenantId, actor) {
@@ -1335,14 +1375,14 @@ export function startBillingJob(intervalMs = 5 * 60 * 1000) {
 
 // Plan per company, with live usage, for the B2B Accounts and Subscription screens.
 export async function listAssignments() {
-  await settleBilling()
+  settleSoon()
   const { rows } = await query(
     `SELECT s.id, s.tenant_id AS "tenantId", s.tier_id AS "tierId", s.tier_name AS "tierName", s.tier_kind AS "tierKind",
             s.status, s.starts_at AS "startsAt", s.ends_at AS "endsAt", s.changed_by AS "changedBy"
-     FROM billing_subscriptions s WHERE s.status IN ('active', 'scheduled') OR s.tenant_id IN (SELECT tenant_id FROM billing_subscriptions)
+     FROM billing_subscriptions s
      ORDER BY s.starts_at DESC`,
   )
-  const { usageFor } = await import('./billing.usage.js')
+  const { usageForMany } = await import('./billing.usage.js')
   const byTenant = {}
   for (const r of rows) {
     if (!byTenant[r.tenantId]) byTenant[r.tenantId] = { active: null, scheduled: null, history: [] }
@@ -1351,25 +1391,33 @@ export async function listAssignments() {
     if (r.status === 'scheduled') slot.scheduled = r
     slot.history.push(r)
   }
+  // Usage, pending changes and next billing dates for every company in one query each (no per-company queries).
+  const tenantIds = Object.keys(byTenant)
+  const activeIds = tenantIds.filter((id) => byTenant[id].active)
+  const [usageOf, pendingOf, { rows: next }] = await Promise.all([
+    usageForMany(activeIds),
+    pendingTierChangesFor(tenantIds),
+    query(
+      `SELECT i.tenant_id AS "tenantId", min(i.issue_date)::text AS "nextDate" FROM billing_invoices i
+       WHERE i.status = 'upcoming' GROUP BY i.tenant_id`,
+    ),
+  ])
   const out = {}
-  for (const [tenantId, slot] of Object.entries(byTenant)) {
+  for (const tenantId of tenantIds) {
+    const slot = byTenant[tenantId]
     out[tenantId] = {
       tierId: slot.active?.tierId || null,
       startedAt: slot.active ? isoDate(slot.active.startsAt) : null,
       nextBillingDate: null,
       pending: slot.scheduled ? { tierId: slot.scheduled.tierId, effectiveOn: isoDate(slot.scheduled.startsAt) } : null,
-      pendingTierChange: await pendingTierChangeFor(tenantId),
-      usage: slot.active ? await usageFor(tenantId) : {},
+      pendingTierChange: pendingOf[tenantId] || null,
+      usage: slot.active ? usageOf[tenantId] : {},
       history: slot.history.map((h) => ({
         at: String(h.startsAt).slice(0, 16).replace('T', ' '), by: h.changedBy || 'System', from: '', to: h.tierName,
         tierId: h.tierId, effectiveOn: isoDate(h.startsAt), status: h.status,
       })),
     }
   }
-  const { rows: next } = await query(
-    `SELECT i.tenant_id AS "tenantId", min(i.issue_date)::text AS "nextDate" FROM billing_invoices i
-     WHERE i.status = 'upcoming' GROUP BY i.tenant_id`,
-  )
   for (const n of next) if (out[n.tenantId]) out[n.tenantId].nextBillingDate = n.nextDate
   return out
 }

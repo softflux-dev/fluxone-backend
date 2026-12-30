@@ -1,12 +1,12 @@
 // Company Admin view of billing (spec 7). Read-only. Every query is scoped to the caller's tenant.
 import { query } from '../../../config/db.js'
 import { activeLimits, usageFor, limitView, USAGE_LABELS, overLimitState } from './billing.usage.js'
-import { settleBilling, pendingTierChangeFor } from './billing.service.js'
+import { settleSoon, pendingTierChangeFor } from './billing.service.js'
 
 const PLAN_KIND_LABEL = { standard: 'Standard', custom: 'Custom', enterprise: 'Enterprise License' }
 
 export async function companyOverview(tenantId) {
-  await settleBilling()
+  settleSoon()
   const plan = await activeLimits(tenantId)
   const usage = await usageFor(tenantId)
   const { rows: [settings] } = await query(
