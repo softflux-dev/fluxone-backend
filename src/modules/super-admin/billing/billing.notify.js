@@ -1,6 +1,29 @@
 // Billing email outbox (spec 6). Changes queue a row; dispatchPending() sends it after the transaction.
 import { query } from '../../../config/db.js'
 import { sendBillingEmail } from '../../../mail/mail.service.js'
+import { licenseFileContent } from './billing.files.js'
+import { invoicePdf } from './billing.pdf.js'
+
+// A licence's first milestone invoice goes out with the invoice PDF and the contract PDF (Flow 8.1).
+// Other milestone invoices go out with the invoice PDF only.
+async function attachmentsFor(invoiceId) {
+  if (!invoiceId) return []
+  const { rows: [m] } = await query(
+    `SELECT m.seq, m.tier_id AS "tierId" FROM billing_license_milestones m WHERE m.invoice_id = $1`,
+    [invoiceId],
+  )
+  if (!m) return []
+  const { getInvoice, getSettings } = await import('./billing.service.js')
+  const inv = await getInvoice(invoiceId)
+  const settings = await getSettings()
+  const pdf = await invoicePdf({ ...inv, support: { supportEmail: settings.supportEmail, supportPhone: settings.supportPhone } })
+  const files = [{ filename: `${inv.displayId}.pdf`, content: pdf, contentType: 'application/pdf' }]
+  if (m.seq === 1) {
+    const contract = await licenseFileContent({ query }, m.tierId, 'contract')
+    if (contract) files.push({ filename: contract.fileName, content: contract.content, contentType: 'application/pdf' })
+  }
+  return files
+}
 
 const money = (n) => `PKR ${Number(n).toLocaleString('en-US', { maximumFractionDigits: 2 })}`
 
@@ -84,7 +107,7 @@ async function nameFor(tenantId) {
 // Sends pending rows. Called after each billing operation commits. Failures are recorded, not thrown.
 export async function dispatchPending(limit = 50) {
   const { rows } = await query(
-    `SELECT n.id, n.tenant_id AS "tenantId", n.template, n.vars FROM billing_notifications n
+    `SELECT n.id, n.tenant_id AS "tenantId", n.template, n.vars, n.invoice_id AS "invoiceId" FROM billing_notifications n
      WHERE n.status = 'pending' ORDER BY n.created_at LIMIT $1`,
     [limit],
   )
@@ -102,7 +125,14 @@ export async function dispatchPending(limit = 50) {
     }
     const vars = { name: await nameFor(row.tenantId), supportEmail: settings.supportEmail || 'support', supportPhone: settings.supportPhone || '', ...row.vars }
     const { subject, text } = render(vars)
-    const result = await sendBillingEmail({ to, subject, text })
+    let attachments = []
+    try {
+      attachments = row.template === 'issued' ? await attachmentsFor(row.invoiceId) : []
+    } catch (err) {
+      await query(`UPDATE billing_notifications SET status = 'failed', error = $2 WHERE id = $1`, [row.id, `attachments: ${err.message}`])
+      continue
+    }
+    const result = await sendBillingEmail({ to, subject, text, attachments })
     const status = result?.error ? 'failed' : result?.stubbed ? 'stubbed' : 'sent'
     await query(
       `UPDATE billing_notifications SET status = $2, recipient = $3, error = $4, sent_at = now() WHERE id = $1`,

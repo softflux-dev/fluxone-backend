@@ -201,6 +201,6 @@ export function sendAccountCreationOtpEmail({ email, otp }) {
 }
 
 // Billing emails (plain text). Never throws: the billing change is already committed.
-export async function sendBillingEmail({ to, subject, text }) {
-  return sendMail({ to, subject, text })
+export async function sendBillingEmail({ to, subject, text, attachments = [] }) {
+  return sendMail({ to, subject, text, attachments })
 }

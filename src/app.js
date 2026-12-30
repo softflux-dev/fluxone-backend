@@ -66,7 +66,8 @@ app.use(
   }),
 )
 app.use(compression())
-app.use(express.json({ limit: '2mb' }))
+// 8 MB covers a 5 MB licence PDF sent as base64 (Flow 8 contract upload).
+app.use(express.json({ limit: '8mb' }))
 // Cap urlencoded bodies (was unlimited — DoS vector)
 app.use(express.urlencoded({ extended: true, limit: '2mb' }))
 app.use(morgan(isProd ? 'combined' : 'dev'))
