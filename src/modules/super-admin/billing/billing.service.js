@@ -231,6 +231,18 @@ async function applyTierEdit(client, tier, actor) {
     if (!change.changed) {
       // The edit was reverted to what the company already has: nothing is pending.
       await client.query(`UPDATE billing_subscriptions SET terms_effective_on = NULL WHERE id = $1`, [sub.id])
+      // D1: an upcoming invoice may still carry the price from the first edit. Put the stored price back.
+      const { rows: reverted } = await client.query(
+        `SELECT id, period_start::text AS "periodStart", period_end::text AS "periodEnd" FROM billing_invoices
+         WHERE subscription_id = $1 AND status = 'upcoming' AND price <> $2`,
+        [sub.id, sub.price],
+      )
+      for (const inv of reverted) {
+        await client.query(
+          `UPDATE billing_invoices SET price = $2, plan_name = $3, items = $4::jsonb WHERE id = $1`,
+          [inv.id, sub.price, tier.name, JSON.stringify([{ description: `${tier.name} (${inv.periodStart} to ${inv.periodEnd})`, amount: sub.price }])],
+        )
+      }
       continue
     }
     const effective = sub.effectiveOn || (await effectiveDateFor(client, sub, tier))
@@ -525,6 +537,37 @@ async function markLiveOrPending(client, sub, invoiceId, at) {
   await goLive(client, sub.tenantId, sub.id, at)
 }
 
+// A subscription is in force once its first invoice is paid (live_at is set then).
+async function isLive(client, subId) {
+  const { rows: [r] } = await client.query(`SELECT live_at FROM billing_subscriptions WHERE id = $1`, [subId])
+  return Boolean(r?.live_at)
+}
+
+// D2: a plan change made while the previous change is still unpaid (for example an immediate upgrade whose adjustment
+// is unpaid) drops that unpaid plan. Its unpaid, overdue and upcoming invoices are cancelled, so the company is not billed
+// for a plan it has left. The plan it last paid for is brought back as the basis of the new change, so the difference
+// and the credit are worked out from what was paid. Returns that basis, or null when the company never had a paid plan.
+async function dropUnpaidPlan(client, unpaid) {
+  const { rows: [basis] } = await client.query(
+    `${SUB_SELECT} WHERE s.tenant_id = $1 AND s.status = 'ended' AND s.live_at IS NOT NULL ORDER BY s.live_at DESC LIMIT 1`,
+    [unpaid.tenantId],
+  )
+  if (!basis) return null
+  await client.query(
+    `UPDATE billing_invoices SET status = 'cancelled', reason = 'Plan changed' WHERE subscription_id = $1 AND status IN ('unpaid', 'overdue', 'upcoming')`,
+    [unpaid.id],
+  )
+  await client.query(`UPDATE billing_subscriptions SET status = 'ended', ends_at = now(), activation_invoice_id = NULL WHERE id = $1`, [unpaid.id])
+  // The paid plan is in force again: its cancelled next invoice comes back, so its billing date is kept.
+  await client.query(`UPDATE billing_subscriptions SET status = 'active', ends_at = NULL WHERE id = $1`, [basis.id])
+  await client.query(
+    `UPDATE billing_invoices SET status = 'upcoming', reason = NULL
+     WHERE subscription_id = $1 AND status = 'cancelled' AND reason = 'Plan changed' AND issue_date >= $2::date`,
+    [basis.id, isoDate(new Date())],
+  )
+  return basis
+}
+
 async function assignPlanTx(tenantId, tierId, actor, { startsAt, immediate = false } = {}) {
   return withTransaction(async (client) => {
     await client.query(`SELECT pg_advisory_xact_lock(hashtext('billing:' || $1))`, [tenantId])
@@ -536,11 +579,21 @@ async function assignPlanTx(tenantId, tierId, actor, { startsAt, immediate = fal
     if (tier.kind === 'standard' && tier.status !== 'active') throw httpError(409, 'This tier is inactive and cannot be assigned.')
     if (tier.kind !== 'standard' && tier.tenantId !== tenantId) throw httpError(409, 'This custom tier belongs to another company.')
 
-    const current = await currentSubscription(client, tenantId)
+    let current = await currentSubscription(client, tenantId)
     if (current?.tierId === tier.id) throw httpError(409, 'The company is already on this plan.')
+    if (current && !(await isLive(client, current.id))) {
+      const basis = await dropUnpaidPlan(client, current)
+      if (basis) {
+        await audit(client, actor, 'Unpaid plan change cancelled', 'company', tenantId, company.name, { tier: current.tierName }, { tier: basis.tierName })
+        current = basis
+        if (current.tierId === tier.id) throw httpError(409, 'The company is already on this plan.')
+      }
+    }
 
     const scheduled = await currentSubscription(client, tenantId, 'scheduled')
     if (scheduled) {
+      // D3: a replaced scheduled change leaves a record, so the history shows what was dropped.
+      await audit(client, actor, 'Scheduled plan change replaced', 'company', tenantId, company.name, { tier: scheduled.tierName }, null)
       await client.query(`DELETE FROM billing_invoices WHERE subscription_id = $1 AND status = 'upcoming'`, [scheduled.id])
       await client.query(`DELETE FROM billing_subscriptions WHERE id = $1`, [scheduled.id])
     }

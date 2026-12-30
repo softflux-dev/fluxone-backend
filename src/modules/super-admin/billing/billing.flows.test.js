@@ -6,6 +6,7 @@ import assert from 'node:assert/strict'
 import { query, pool } from '../../../config/db.js'
 import * as s from './billing.service.js'
 import { overKeys } from './billing.usage.js'
+import { companyOverview } from './billing.company.js'
 
 const stamp = `${Date.now().toString(36)}`
 const ACTOR = 'Automated test'
@@ -344,6 +345,70 @@ test('over-limit detection: only keys above their numeric limit count (D27 to D2
   const plan = { limits: { maxBranches: { value: 2 }, maxCashiers: { unlimited: true }, maxProducts: { value: 5 } } }
   assert.deepEqual(overKeys(plan, { maxBranches: 3, maxCashiers: 99, maxProducts: 5 }), ['maxBranches'])
   assert.deepEqual(overKeys(plan, { maxBranches: 2, maxCashiers: 0, maxProducts: 0 }), [])
+})
+
+test('D1: a tier edit reverted to the stored terms puts the stored price back on the upcoming invoice', async () => {
+  const t = await newCompany('revert price')
+  const tier = await s.createTier({ name: `TEST Revert price ${stamp}`, price: 100, billingCycle: 'monthly', limits: LIMITS }, ACTOR)
+  createdStandard.push(tier.id)
+  await s.assignPlan(t, tier.id, ACTOR)
+  const upcomingAmount = async () => (await invoices(t)).find((i) => i.status === 'upcoming').amount
+  await s.updateTier(tier.id, { price: 150, limits: LIMITS }, ACTOR)
+  assert.equal(await upcomingAmount(), 150)
+  await s.updateTier(tier.id, { price: 100, limits: LIMITS }, ACTOR)
+  assert.equal(await upcomingAmount(), 100, 'the stored price is back on the upcoming invoice')
+  assert.equal(await s.pendingTierChangeFor(t), null)
+})
+
+test('D2: a change made while an upgrade is unpaid drops the upgrade; the credit is worked out from the paid plan; the next invoice uses it', async () => {
+  const t = await newCompany('drop unpaid upgrade')
+  const a = await customTier(t, 'TEST D2 A 100', 100)
+  const b = await customTier(t, 'TEST D2 B 250', 250)
+  const c = await customTier(t, 'TEST D2 C 60', 60)
+  await s.assignPlan(t, a, ACTOR)
+  await s.markPaid((await invoices(t)).find((i) => i.status === 'unpaid').id, { method: 'Cash' }, ACTOR)
+  await s.assignPlan(t, b, ACTOR, { immediate: true })
+  assert.equal((await adjustments(t)).find((i) => i.amount === 150).status, 'unpaid')
+  await s.assignPlan(t, c, ACTOR, { immediate: true })
+  assert.equal((await adjustments(t)).find((i) => i.amount === 150).status, 'cancelled', 'the unpaid upgrade adjustment is cancelled')
+  const sub = await activeSub(t)
+  assert.equal(sub.tierId, c)
+  assert.equal(sub.credit, 40, 'credit is the 100 paid minus 60, not 250 minus 60')
+  const upcoming = (await invoices(t)).filter((i) => i.status === 'upcoming')
+  assert.equal(upcoming.length, 1, 'the new plan has one upcoming invoice')
+  assert.ok(upcoming[0].items.includes('TEST D2 C 60'))
+  await fastForwardUpcoming(t)
+  const issued = (await invoices(t)).find((i) => i.items.includes('TEST D2 C 60') && !['upcoming', 'cancelled'].includes(i.status))
+  assert.equal(issued.amount, 20, 'the 60 invoice is settled by 40 of credit')
+  assert.ok(issued.items.includes('Credit from plan change'))
+  assert.equal((await activeSub(t)).credit, 0, 'the credit is used up')
+})
+
+test('D3: replacing a scheduled plan change writes an audit line for the change it drops', async () => {
+  const t = await newCompany('replace scheduled')
+  const a = await customTier(t, 'TEST D3 A 100', 100)
+  const b = await customTier(t, 'TEST D3 B 200', 200)
+  const c = await customTier(t, 'TEST D3 C 150', 150)
+  await s.assignPlan(t, a, ACTOR)
+  await s.markPaid((await invoices(t)).find((i) => i.status === 'unpaid').id, { method: 'Cash' }, ACTOR)
+  await s.assignPlan(t, b, ACTOR)
+  await s.assignPlan(t, c, ACTOR)
+  const { rows } = await query(
+    `SELECT target_label, old_value FROM billing_audit_log WHERE target_type = 'company' AND target_id = $1 AND action = 'Scheduled plan change replaced'`, [t])
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].old_value.tier, 'TEST D3 B 200', 'the audit line names the dropped change')
+  assert.equal((await scheduledSub(t)).tierId, c)
+})
+
+test('D5: a scheduled plan change shows a banner on the Company Admin screen', async () => {
+  const t = await newCompany('scheduled banner')
+  const a = await customTier(t, 'TEST D5 A 100', 100)
+  const b = await customTier(t, 'TEST D5 B 200', 200)
+  await s.assignPlan(t, a, ACTOR)
+  await s.markPaid((await invoices(t)).find((i) => i.status === 'unpaid').id, { method: 'Cash' }, ACTOR)
+  await s.assignPlan(t, b, ACTOR)
+  const view = await companyOverview(t)
+  assert.ok(view.banners.some((x) => x.text.startsWith('Your plan changes to TEST D5 B 200 on ')), 'the scheduled change has a banner')
 })
 
 after(async () => {

@@ -61,6 +61,10 @@ export async function companyOverview(tenantId) {
         : `Your ${pending.plan} plan changes on ${date}. ${pending.lines}${over}`,
     })
   }
+  // D5: a plan change scheduled for a later date (Change Plan, or a chosen time) has its own banner.
+  if (scheduled) {
+    banners.push({ tone: 'amber', text: `Your plan changes to ${scheduled.name} on ${new Date(scheduled.startsAt).toISOString().slice(0, 10)}.` })
+  }
   if (open.overdue > 0) banners.push({ tone: 'red', text: 'You have an overdue invoice.' })
   if (licence?.incompleteAtIssueDate) {
     banners.push({ tone: 'amber', text: 'Payment is incomplete at the licence issue date. Please clear the outstanding milestones. Nothing has been blocked.' })
