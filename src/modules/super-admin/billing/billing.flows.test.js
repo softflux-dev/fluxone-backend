@@ -204,7 +204,8 @@ test('Flow 6: a tier edit reaches each company at its next billing cycle, not be
     `SELECT price_snapshot::float8 AS price, limits_snapshot->'maxBranches'->>'value' AS branches, terms_effective_on::text AS "effectiveOn"
      FROM billing_subscriptions WHERE tenant_id = $1 AND status = 'active'`, [t])).rows[0]
 
-  await s.updateTier(tier.id, { price: 150, limits: { ...LIMITS, maxBranches: 20 } }, ACTOR)
+  // Branch managers and inventory managers follow the branch limit, so the total cap is lifted for 20 branches.
+  await s.updateTier(tier.id, { price: 150, limits: { ...LIMITS, maxBranches: 20, maxTotalEmployees: 'unlimited' } }, ACTOR)
   // Not yet: the company keeps its terms until its next billing cycle.
   const pending = await snap()
   assert.equal(pending.price, 100)

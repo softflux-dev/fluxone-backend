@@ -1,25 +1,29 @@
-// PDFs of an enterprise licence: the contract (uploaded at creation) and the signed copy (uploaded with the first payment).
-// Files are checked here and stored in billing_license_files. Content is only read for download and for the email attachment.
+// PDFs of an enterprise licence (Flow 8). At creation the contract and the NDA are uploaded and sent with the first
+// milestone invoice. When the first milestone is paid, the signed contract and the signed NDA are uploaded.
+// Only the upload is checked: it must be a PDF file, and at most 5 MB. The contents are not checked.
+// Files are stored in billing_license_files. Content is only read for download and for the email attachment.
 
 export const LICENSE_FILE_MAX_BYTES = 5 * 1024 * 1024
+export const LICENSE_FILE_KINDS = ['contract', 'nda', 'signed_contract', 'signed_nda']
 
 const fail = (status, message) => Object.assign(new Error(message), { status })
 
 // Accepts { name, data } where data is base64 (a data: URL prefix is allowed). Returns { fileName, content }.
 export function parseLicensePdf(file, label) {
   if (!file || typeof file !== 'object' || !file.data) throw fail(422, `Upload the ${label} as a PDF.`)
+  const name = String(file.name || '').trim()
+  if (!/\.pdf$/i.test(name)) throw fail(422, `The ${label} must be a PDF file.`)
   const base64 = String(file.data).replace(/^data:application\/pdf;base64,/, '')
   const content = Buffer.from(base64, 'base64')
   if (content.length === 0) throw fail(422, `The ${label} file is empty.`)
   if (content.length > LICENSE_FILE_MAX_BYTES) throw fail(422, `The ${label} must be 5 MB or smaller.`)
-  if (content.subarray(0, 5).toString('latin1') !== '%PDF-') throw fail(422, `The ${label} must be a PDF file.`)
-  const base = String(file.name || label).replace(/[^\w.\- ]+/g, '').trim() || label
-  const fileName = /\.pdf$/i.test(base) ? base : `${base}.pdf`
+  const fileName = name.replace(/[^\w.\- ]+/g, '').trim() || `${label}.pdf`
   return { fileName, content }
 }
 
 // Saves a licence file. A second upload of the same kind replaces the first.
 export async function storeLicenseFile(client, { tierId, tenantId, kind, file, actor }) {
+  if (!LICENSE_FILE_KINDS.includes(kind)) throw fail(422, 'Unknown licence document.')
   await client.query(
     `INSERT INTO billing_license_files (tier_id, tenant_id, kind, file_name, content, uploaded_by)
      VALUES ($1, $2, $3, $4, $5, $6)
@@ -36,7 +40,12 @@ export async function licenseFileMeta(db, tierId) {
     [tierId],
   )
   const byKind = Object.fromEntries(rows.map((r) => [r.kind, r]))
-  return { contract: byKind.contract || null, signed: byKind.signed || null }
+  return {
+    contract: byKind.contract || null,
+    nda: byKind.nda || null,
+    signedContract: byKind.signed_contract || null,
+    signedNda: byKind.signed_nda || null,
+  }
 }
 
 // The file itself, for download or for an email attachment.

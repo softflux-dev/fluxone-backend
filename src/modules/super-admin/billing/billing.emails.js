@@ -76,6 +76,23 @@ const TEMPLATES = {
     details: [['Invoice', v.invoiceId], ['Amount', money(v.amount)], ['Reason', v.reason]],
     cta: 'View invoices',
   }),
+  // Flow 8.4: the licence issue date has come with milestones still unpaid. Sent once per licence. Nothing is blocked.
+  licence_incomplete: (v) => ({
+    subject: `Payment for ${v.plan} is incomplete`,
+    heading: 'A licence payment is outstanding',
+    paragraphs: [`The licence issue date for ${v.plan} has been reached, and not all of its milestone payments have been received.`, 'Please clear the outstanding milestones.'],
+    notice: 'Your access is not affected by this reminder.',
+    footer: `Contact ${v.supportEmail} or ${v.supportPhone}.`,
+    cta: 'View invoices',
+  }),
+  // Flow 8.3: the last milestone has been paid.
+  licence_fully_paid: (v) => ({
+    subject: `${v.plan} is fully paid`,
+    heading: 'Your licence is fully paid',
+    paragraphs: [`All milestone payments for ${v.plan} have been received. Thank you.`],
+    footer: `Contact ${v.supportEmail} or ${v.supportPhone}.`,
+    cta: 'View invoices',
+  }),
   plan_changed: (v) => ({
     subject: `Your plan has been changed to ${v.plan}`,
     heading: 'Your plan has changed',

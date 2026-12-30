@@ -34,7 +34,7 @@ async function payActivation(tenantId) {
   const id = await activeActivationInvoice(tenantId)
   assert.ok(id, 'an activation invoice is waiting for payment')
   // The signed copy is only read for a licence's first milestone; other invoices ignore it.
-  await s.markPaid(id, { method: 'Cash', signedCopy: { name: 'signed.pdf', data: Buffer.from('%PDF-1.4\n% signed\n').toString('base64') } }, ACTOR)
+  await s.markPaid(id, { method: 'Cash', signedContract: { name: 'signed-contract.pdf', data: Buffer.from('%PDF-1.4\n% signed\n').toString('base64') }, signedNda: { name: 'signed-nda.pdf', data: Buffer.from('%PDF-1.4\n% signed\n').toString('base64') } }, ACTOR)
 }
 
 after(async () => {
@@ -125,7 +125,7 @@ test('an enterprise license replaces the old limits once its invoice is paid', a
   await s.assignPlan(t, await tierId(t, 'Before Ent', 100, 1), ACTOR, { immediate: true })
   await payActivation(t)
   const issue = new Date(Date.now() + 90 * 86400000).toISOString().slice(0, 10)
-  await s.createEnterpriseLicense(t, { fee: 500, licenseName: 'Ent License', productName: 'White Label', licenseIssueDate: issue, contractPdf: { name: 'contract.pdf', data: Buffer.from('%PDF-1.4\n% contract\n').toString('base64') } }, ACTOR)
+  await s.createEnterpriseLicense(t, { fee: 500, licenseName: 'Ent License', productName: 'White Label', licenseIssueDate: issue, contractPdf: { name: 'contract.pdf', data: Buffer.from('%PDF-1.4\n% contract\n').toString('base64') }, ndaPdf: { name: 'nda.pdf', data: Buffer.from('%PDF-1.4\n% nda\n').toString('base64') } }, ACTOR)
   assert.equal(await liveName(t), 'Before Ent', 'old plan still in force before payment')
   await payActivation(t)
   assert.equal(await liveName(t), 'Ent License')

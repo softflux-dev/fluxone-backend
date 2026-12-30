@@ -13,6 +13,12 @@ export const USAGE_LABELS = {
 }
 const ROLE_KEY = { branch_manager: 'maxBranchManagers', inventory_manager: 'maxInventoryManagers', cashier: 'maxCashiers' }
 
+// One Branch Manager and one Inventory Manager per branch: their limits always follow the branch limit (Flow 9 rule).
+export function withBranchRoleLimits(limits) {
+  if (!limits || !limits.maxBranches) return limits
+  return { ...limits, maxBranchManagers: { ...limits.maxBranches }, maxInventoryManagers: { ...limits.maxBranches } }
+}
+
 // The active plan's limits, or null when the company has no plan yet.
 export async function activeLimits(tenantId, db = query) {
   // The plan in force is the latest one that has gone live (see billing_subscriptions.live_at).
@@ -22,7 +28,7 @@ export async function activeLimits(tenantId, db = query) {
      ORDER BY s.live_at DESC LIMIT 1`,
     [tenantId],
   )
-  return rows[0] || null
+  return rows[0] ? { ...rows[0], limits: withBranchRoleLimits(rows[0].limits) } : null
 }
 
 // Counts per rule: active branches; active employees per role; products (a variant counts once: its
