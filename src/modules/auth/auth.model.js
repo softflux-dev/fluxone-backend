@@ -141,7 +141,7 @@ export async function updateAuthProfile(userId, tenantId, { fullName, email, ima
   const { rows } = await query(
     `
       WITH prev AS (
-        SELECT id, email FROM users WHERE id = $1 AND tenant_id = $2 FOR UPDATE
+        SELECT id, email, full_name, image_url FROM users WHERE id = $1 AND tenant_id = $2 FOR UPDATE
       )
       UPDATE users u
       SET
@@ -150,7 +150,10 @@ export async function updateAuthProfile(userId, tenantId, { fullName, email, ima
         image_url = COALESCE($5, u.image_url)
       FROM prev
       WHERE u.id = prev.id
-      RETURNING u.id, prev.email AS "previousEmail"
+      RETURNING u.id, prev.email AS "previousEmail",
+        prev.full_name IS DISTINCT FROM u.full_name AS "nameChanged",
+        lower(trim(prev.email)) IS DISTINCT FROM lower(trim(u.email)) AS "emailChanged",
+        prev.image_url IS DISTINCT FROM u.image_url AS "photoChanged"
     `,
     [userId, tenantId, fullName || null, email || null, imageUrl || null],
   )

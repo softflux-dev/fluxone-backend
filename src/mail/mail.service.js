@@ -139,6 +139,10 @@ export async function sendPasswordResetOtpEmail(payload) {
   return sendMail({ to: payload.toEmail, subject, text, html })
 }
 
+export function sendInventoryLeaveEmail({ toEmail, title, body }) {
+  return sendMail({ to: toEmail, subject: title, text: body })
+}
+
 export async function sendLeaveRejectedEmail({ toEmail, leaveRef, decisionReason }) {
   const request = leaveRef ? `Your leave request ${leaveRef}` : 'Your leave request'
   const reason = decisionReason ? `\n\nReason: ${decisionReason}` : ''

@@ -7,6 +7,49 @@ import {
   createNotification,
 } from './notifications.model.js'
 import { ROLE_IDS, ROLES } from '../../config/constants.js'
+import { sendInventoryLeaveEmail } from '../../mail/mail.service.js'
+import { z } from 'zod'
+
+// PostgreSQL DATE values are calendar dates, including when parsed as local midnight.
+function leaveDate(value) {
+  if (typeof value === 'string') return value.slice(0, 10)
+  return new Date(Date.UTC(value.getFullYear(), value.getMonth(), value.getDate()))
+    .toISOString().slice(0, 10)
+}
+
+export async function notifyInventoryLeave(tenantId, leave, staff) {
+  if (staff?.role !== ROLES.INVENTORY_MANAGER || !staff.userId ||
+      !leave.branchId || staff.branchId !== leave.branchId || staff.id !== leave.staffId) return null
+  const { status } = leave
+  if (!['approved', 'rejected', 'cancelled'].includes(status)) return null
+
+  const startDate = leaveDate(leave.startDate)
+  const endDate = leaveDate(leave.endDate)
+  const days = (Date.parse(endDate) - Date.parse(startDate)) / 86400000 + 1
+  if (!(days >= 1)) return null
+  const format = new Intl.DateTimeFormat('en-GB', {
+    day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC',
+  })
+  const dates = format.formatRange(new Date(startDate), new Date(endDate))
+  const title = `Leave ${status}`
+  const body = `Your Branch Manager has ${status} your leave for ${dates} (${days} ${days === 1 ? 'day' : 'days'}).`
+  const inbox = createNotification(tenantId, {
+    recipientUserId: staff.userId,
+    type: 'leave_decision',
+    title,
+    body,
+    entityType: 'leave',
+    entityId: leave.id,
+    meta: { leaveId: leave.id, status, startDate, endDate, days },
+  })
+  const address = z.string().trim().email()
+  const toEmail = [staff.email, staff.contactEmail].find(value => address.safeParse(value).success)
+  if (toEmail) {
+    void sendInventoryLeaveEmail({ toEmail: toEmail.trim(), title, body })
+      .catch(error => console.error('[leaves] Email delivery failed:', error.message))
+  }
+  return inbox
+}
 
 // BM submitted personal leave → notify all tenant admins
 export async function notifyAdminsOfLeaveRequest(tenantId, leave, { managerName, branchName }) {
@@ -605,5 +648,22 @@ export async function notifyEmailChanged(tenantId, {
       newEmail,
       actorUserId: actorUserId || null,
     },
+  })
+}
+
+export async function notifyInventoryProfileChanged(tenantId, user, changes) {
+  if (user.role !== ROLES.INVENTORY_MANAGER || !user.branchId || !changes.length) return []
+
+  const managers = await listBranchManagerIdsForBranch(tenantId, user.branchId)
+  const recipients = managers.filter((id) => id !== user.id)
+  if (!recipients.length) return []
+
+  const fields = new Intl.ListFormat('en').format(changes)
+  return createNotificationsForUsers(tenantId, recipients, {
+    type: 'inventory_manager_profile_changed',
+    title: 'Inventory Manager profile updated',
+    body: (user.fullName || 'Inventory Manager') + ' changed their ' + fields + '.',
+    linkPath: '/branch/staff',
+    meta: { actorUserId: user.id, branchId: user.branchId, changes },
   })
 }

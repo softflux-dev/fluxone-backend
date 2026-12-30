@@ -1,5 +1,6 @@
 ﻿// Full-catalog Import / Export — category resolve-or-create, singles / variants / bundles.
 // Import never uses file itemCodes — server generates UUID + searchable item_code.
+import { productPurchaseSql } from './product.shared.js'
 import crypto from 'crypto'
 import { tenantQuery } from '../../../config/db.js'
 import { PRODUCT_TYPES } from '../../../config/constants.js'
@@ -296,7 +297,7 @@ export async function buildProductExportRows(tenantId, { branchId = null } = {})
         p.reorder_point AS "reorderPoint",
         p.description,
         p.discount_percent AS "discountPercent",
-        p.purchase_price AS "purchasePrice",
+        ${productPurchaseSql} AS "purchasePrice",
         p.selling_price AS "sellingPrice",
         p.daily_price_change AS "dailyPriceChange",
         cat.name AS "category",

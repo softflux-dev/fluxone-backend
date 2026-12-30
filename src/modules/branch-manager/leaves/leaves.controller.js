@@ -14,7 +14,7 @@ import {
 } from '../attendance/attendance.model.js'
 import { getStaffById } from '../staff/staff.model.js'
 import { resolveListBranchId } from '../staff/staff.access.js'
-import { notifyAdminsOfLeaveRequest } from '../../notifications/notifications.service.js'
+import { notifyAdminsOfLeaveRequest, notifyInventoryLeave } from '../../notifications/notifications.service.js'
 import { tenantQuery } from '../../../config/db.js'
 import { success, fail, failFromError } from '../../../utils/response.util.js'
 
@@ -44,6 +44,16 @@ function requireBranchId(req) {
   } catch (err) {
     err.status = err.status || 403
     throw err
+  }
+}
+
+async function sendStaffLeaveNotice(tenantId, leave, staffRow) {
+  try {
+    const staff = staffRow ?? await getStaffById(tenantId, leave.staffId, { branchId: leave.branchId })
+    await notifyInventoryLeave(tenantId, leave, staff)
+  } catch (error) {
+    // Leave and attendance have already been saved.
+    console.error('[leaves] Staff notification failed:', error.message)
   }
 }
 
@@ -111,6 +121,7 @@ export async function addLeave(req, res) {
           createdBy: req.user.id,
         })
       }
+      await sendStaffLeaveNotice(req.tenantId, leave, staffRow)
     }
 
     return success(
@@ -179,6 +190,11 @@ export async function editLeave(req, res) {
       }
     }
 
+    if (updated && (existing.status !== updated.status ||
+      toIsoDate(existing.startDate) !== toIsoDate(updated.startDate) ||
+      toIsoDate(existing.endDate) !== toIsoDate(updated.endDate))) {
+      await sendStaffLeaveNotice(req.tenantId, updated)
+    }
     return success(res, updated)
   } catch (err) {
     return failFromError(res, err, 'Failed to update leave')
