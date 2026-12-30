@@ -114,7 +114,10 @@ async function licenceView(tierId, companyName) {
     milestones: summary.milestones.map((m) => ({
       seq: m.seq, name: m.name, amount: m.amount, status: m.status, sendOn: m.sendOn, dueDate: m.dueDate, invoiceDisplayId: m.invoiceDisplayId || null,
     })),
-    files: { contract: Boolean(files.contract), signed: Boolean(files.signed) },
+    files: {
+      contract: Boolean(files.contract), nda: Boolean(files.nda),
+      signedContract: Boolean(files.signedContract), signedNda: Boolean(files.signedNda),
+    },
   }
 }
 

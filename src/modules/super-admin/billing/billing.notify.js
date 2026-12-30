@@ -19,8 +19,11 @@ async function attachmentsFor(invoiceId) {
   const pdf = await invoicePdf({ ...inv, support: { supportEmail: settings.supportEmail, supportPhone: settings.supportPhone } })
   const files = [{ filename: `${inv.displayId}.pdf`, content: pdf, contentType: 'application/pdf' }]
   if (m.seq === 1) {
-    const contract = await licenseFileContent({ query }, m.tierId, 'contract')
+    // The contract and the NDA go out with the first invoice (Flow 8.1).
+    for (const kind of ['contract', 'nda']) {
+    const contract = await licenseFileContent({ query }, m.tierId, kind)
     if (contract) files.push({ filename: contract.fileName, content: contract.content, contentType: 'application/pdf' })
+    }
   }
   return files
 }

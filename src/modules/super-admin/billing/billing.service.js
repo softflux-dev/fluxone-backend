@@ -3,13 +3,15 @@ import { query, withTransaction } from '../../../config/db.js'
 import { queueNotice, dispatchPending } from './billing.notify.js'
 import { parseLicensePdf, storeLicenseFile, licenseFileMeta, licenseFileContent } from './billing.files.js'
 import { applyCredit, changeAmounts } from './billing.pricing.js'
-import { resetOverLimitClock, OVER_LIMIT_HOURS, usageFor, overKeys, USAGE_LABELS } from './billing.usage.js'
+import { resetOverLimitClock, OVER_LIMIT_HOURS, usageFor, overKeys, USAGE_LABELS, withBranchRoleLimits } from './billing.usage.js'
 import { enforceOverLimit, goLive, goLiveForInvoice, liftSystemBlocks } from './billing.planblock.js'
 
 export const LIMIT_KEYS = [
   'maxBranches', 'maxBranchManagers', 'maxInventoryManagers', 'maxCashiers', 'maxTotalEmployees', 'maxProducts', 'maxBundles',
 ]
 const ROLE_LIMIT_KEYS = ['maxBranchManagers', 'maxInventoryManagers', 'maxCashiers']
+// Each branch has one Branch Manager and one Inventory Manager, so these follow the branch limit (not typed in).
+const DERIVED_LIMIT_KEYS = ['maxBranchManagers', 'maxInventoryManagers']
 const CYCLE_MONTHS = { monthly: 1, quarterly: 3, yearly: 12 }
 const PAYMENT_METHODS = ['Cash', 'Bank Transfer', 'Other']
 const TERM_DEFAULT = 7
@@ -41,6 +43,7 @@ const daysBetween = (a, b) => Math.round((Date.parse(`${b}T00:00:00Z`) - Date.pa
 export function normalizeLimits(input = {}) {
   const out = {}
   for (const key of LIMIT_KEYS) {
+    if (DERIVED_LIMIT_KEYS.includes(key)) continue
     const raw = input[key]
     if (raw === undefined || raw === null || raw === '') {
       if (key === 'maxTotalEmployees') { out[key] = { unlimited: true }; continue }
@@ -51,6 +54,7 @@ export function normalizeLimits(input = {}) {
     if (!Number.isInteger(n) || n < 0) throw httpError(422, `${key} must be a whole number from 0, or Unlimited.`)
     out[key] = { value: n }
   }
+  Object.assign(out, withBranchRoleLimits(out))
   const total = out.maxTotalEmployees
   if (!total.unlimited) {
     for (const key of ROLE_LIMIT_KEYS) {
@@ -115,7 +119,7 @@ function tierSnapshot(tier) {
   if (!tier) return null
   return {
     name: tier.name, kind: tier.kind, price: tier.price, billingCycle: tier.billingCycle,
-    limits: tier.limits, status: tier.status, isDefault: tier.isDefault,
+    limits: withBranchRoleLimits(tier.limits), status: tier.status, isDefault: tier.isDefault,
   }
 }
 
@@ -703,6 +707,7 @@ async function createEnterpriseLicenseTx(tenantId, input, actor, existingClient 
   const milestones = normalizeMilestones(input.milestones, fee)
   // The contract PDF is sent with the first milestone invoice (Flow 8.1).
   const contract = parseLicensePdf(input.contractPdf, 'contract')
+  const nda = parseLicensePdf(input.ndaPdf, 'NDA')
   const whiteLabel = {
     productName,
     domain: String(input.domain || '').trim(),
@@ -722,6 +727,7 @@ async function createEnterpriseLicenseTx(tenantId, input, actor, existingClient 
     )
     const tierId = rows[0].id
     await storeLicenseFile(client, { tierId, tenantId, kind: 'contract', file: contract, actor })
+    await storeLicenseFile(client, { tierId, tenantId, kind: 'nda', file: nda, actor })
     for (const m of milestones) {
       await client.query(
         `INSERT INTO billing_license_milestones (tier_id, tenant_id, seq, name, amount, note) VALUES ($1, $2, $3, $4, $5, $6)`,
@@ -837,7 +843,7 @@ export async function licenseSummary(db, tierId) {
   const files = await licenseFileMeta(db, tier.id)
   return {
     tierId: tier.id, licenceId: licenceIdOf(tier.id), name: tier.name, fee: tier.fee, issueDate: tier.issueDate, deliveryType: tier.deliveryType,
-    whiteLabel: tier.whiteLabel, limits: tier.limits || {}, milestones, paidCount, total: milestones.length, fullyPaid, files,
+    whiteLabel: tier.whiteLabel, limits: withBranchRoleLimits(tier.limits || {}), milestones, paidCount, total: milestones.length, fullyPaid, files,
     incompleteAtIssueDate: Boolean(tier.issueDate && tier.issueDate < today && !fullyPaid),
   }
 }
@@ -1046,18 +1052,24 @@ async function markPaidTx(id, input, actor) {
   return withTransaction(async (client) => {
     const inv = await lockInvoice(client, id)
     if (!['unpaid', 'overdue'].includes(inv.status)) throw httpError(409, 'Only an Unpaid or Overdue invoice can be marked as paid.')
-    // The first milestone of a licence needs the signed copy of the contract (Flow 8.3).
+    // The first milestone of a licence needs the signed contract and the signed NDA (Flow 8.3).
     const { rows: [firstOf] } = await client.query(
       `SELECT m.tier_id AS "tierId", m.tenant_id AS "tenantId" FROM billing_license_milestones m WHERE m.invoice_id = $1 AND m.seq = 1`,
       [id],
     )
     if (firstOf) {
-      if (input.signedCopy) {
-        const signed = parseLicensePdf(input.signedCopy, 'signed copy of the contract')
-        await storeLicenseFile(client, { tierId: firstOf.tierId, tenantId: firstOf.tenantId, kind: 'signed', file: signed, actor })
-      } else {
-        const existing = await licenseFileContent(client, firstOf.tierId, 'signed')
-        if (!existing) throw httpError(422, 'Upload the signed copy of the contract before marking the first milestone as paid.')
+      const signed = [['signed_contract', input.signedContract, 'signed contract'], ['signed_nda', input.signedNda, 'signed NDA']]
+      for (const [kind, file, label] of signed) {
+        if (file) {
+          await storeLicenseFile(client, { tierId: firstOf.tierId, tenantId: firstOf.tenantId, kind, file: parseLicensePdf(file, label), actor })
+        }
+      }
+      const missing = []
+      for (const [kind, , label] of signed) {
+        if (!(await licenseFileContent(client, firstOf.tierId, kind))) missing.push(label)
+      }
+      if (missing.length) {
+        throw httpError(422, `Upload the ${missing.join(' and the ')} before marking the first milestone as paid.`)
       }
     }
     const reference = String(input.reference || '').trim() || null

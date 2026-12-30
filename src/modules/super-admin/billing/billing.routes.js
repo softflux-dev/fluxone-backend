@@ -1,7 +1,7 @@
 import { Router } from 'express'
 import { asyncHandler } from '../../../middlewares/error.middleware.js'
 import { query } from '../../../config/db.js'
-import { licenseFileContent } from './billing.files.js'
+import { licenseFileContent, LICENSE_FILE_KINDS } from './billing.files.js'
 import { success, fail } from '../../../utils/response.util.js'
 import * as m from '../superAdmin.model.js'
 import * as s from './billing.service.js'
@@ -62,7 +62,7 @@ router.get('/licenses', wrapped(() => s.listLicenses()))
 // Flow 8.6: edit a live licence (name, branding, notes, delivery type, limits, fee with rebalanced unissued milestones).
 router.patch('/licenses/:tierId', wrapped(async (req) => s.updateLicense(req.params.tierId, req.body, await actorOf(req))))
 router.get('/licenses/:tierId/files/:kind', asyncHandler(async (req, res) => {
-  if (!['contract', 'signed'].includes(req.params.kind)) return res.status(404).end()
+  if (!LICENSE_FILE_KINDS.includes(req.params.kind)) return res.status(404).end()
   const file = await licenseFileContent({ query }, req.params.tierId, req.params.kind)
   if (!file) return res.status(404).end()
   res.set({ 'Content-Type': 'application/pdf', 'Content-Disposition': `attachment; filename="${file.fileName.replace(/"/g, '')}"` })

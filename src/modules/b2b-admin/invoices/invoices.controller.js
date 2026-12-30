@@ -1,13 +1,13 @@
 import { companyInvoice, companyInvoices, companyOverview } from '../../super-admin/billing/billing.company.js'
 import { invoicePdf, invoiceFileName } from '../../super-admin/billing/billing.pdf.js'
-import { licenseFileContent } from '../../super-admin/billing/billing.files.js'
+import { licenseFileContent, LICENSE_FILE_KINDS } from '../../super-admin/billing/billing.files.js'
 import { query } from '../../../config/db.js'
 import { fail, success } from '../../../utils/response.util.js'
 
 // The company's own licence PDFs: the contract and the signed copy. Only the active licence of the caller's company.
 export async function licenceFileDownload(req, res) {
   const kind = req.params.kind
-  if (!['contract', 'signed'].includes(kind)) return fail(res, 'File not found', 404)
+  if (!LICENSE_FILE_KINDS.includes(kind)) return fail(res, 'File not found', 404)
   const { rows: [sub] } = await query(
     `SELECT tier_id AS "tierId" FROM billing_subscriptions WHERE tenant_id = $1 AND status = 'active' AND tier_kind = 'enterprise'`,
     [req.tenantId],

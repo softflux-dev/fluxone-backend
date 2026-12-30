@@ -5,7 +5,7 @@ import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { query, pool } from '../../../config/db.js'
 import * as s from './billing.service.js'
-import { overLimitState } from './billing.usage.js'
+import { overLimitState, activeLimits } from './billing.usage.js'
 import { invoicePdf } from './billing.pdf.js'
 import { companyOverview } from './billing.company.js'
 
@@ -32,7 +32,7 @@ const MILESTONES = [
 async function licence(tenantId, overrides = {}) {
   await s.createEnterpriseLicense(tenantId, {
     fee: 1000, licenseName: 'TEST Licence', productName: 'White Label', licenseIssueDate: day(90),
-    milestones: MILESTONES, contractPdf: PDF, ...overrides,
+    milestones: MILESTONES, contractPdf: PDF, ndaPdf: PDF, ...overrides,
   }, ACTOR)
   const { rows } = await query(`SELECT id FROM billing_tiers WHERE tenant_id = $1 AND kind = 'enterprise'`, [tenantId])
   return rows[0].id
@@ -43,18 +43,19 @@ const invoicesOf = async (tenantId) => (await query(
   `SELECT id, status, price::float8 AS amount, invoice_type AS type FROM billing_invoices WHERE tenant_id = $1 AND invoice_type = 'enterprise' ORDER BY created_at`,
   [tenantId])).rows
 
-test('8.3: the first milestone cannot be marked paid without the signed copy; a non-PDF is refused', async () => {
+test('8.3: the first milestone cannot be marked paid without the signed contract and signed NDA; a non-PDF name is refused', async () => {
   const t = await newCompany('signed')
   await licence(t)
   const inv = (await invoicesOf(t))[0].id
-  await assert.rejects(s.markPaid(inv, { method: 'Cash' }, ACTOR), (e) => e.status === 422 && /signed copy/.test(e.message))
-  await assert.rejects(s.markPaid(inv, { method: 'Cash', signedCopy: { name: 'x.pdf', data: Buffer.from('hello').toString('base64') } }, ACTOR), (e) => e.status === 422 && /must be a PDF/.test(e.message))
+  await assert.rejects(s.markPaid(inv, { method: 'Cash' }, ACTOR), (e) => e.status === 422 && /signed contract and the signed NDA/.test(e.message))
+  await assert.rejects(s.markPaid(inv, { method: 'Cash', signedContract: { name: 'x.txt', data: Buffer.from('hello').toString('base64') }, signedNda: PDF }, ACTOR), (e) => e.status === 422 && /must be a PDF/.test(e.message))
   assert.equal((await invoicesOf(t))[0].status, 'unpaid', 'nothing changed by the refused payments')
 })
 
-test('8.1: the contract PDF is required at creation', async () => {
+test('8.1: the contract and the NDA are both required at creation', async () => {
   const t = await newCompany('contract')
   await assert.rejects(licence(t, { contractPdf: undefined }), (e) => e.status === 422 && /contract as a PDF/.test(e.message))
+  await assert.rejects(licence(t, { ndaPdf: undefined }), (e) => e.status === 422 && /NDA as a PDF/.test(e.message))
 })
 
 test('8.1: milestones must add up to the licence fee', async () => {
@@ -93,7 +94,7 @@ test('8.3: marking a milestone paid asks for the next send date; rebalance keeps
   const t = await newCompany('rebalance')
   const tier = await licence(t)
   const first = (await summary(tier)).milestones[0]
-  const paid = await s.markPaid((await invoicesOf(t))[0].id, { method: 'Bank Transfer', reference: 'REF-1', signedCopy: PDF }, ACTOR)
+  const paid = await s.markPaid((await invoicesOf(t))[0].id, { method: 'Bank Transfer', reference: 'REF-1', signedContract: PDF, signedNda: PDF }, ACTOR)
   assert.equal(paid.license.paidCount, 1)
   assert.equal(paid.license.needsNextDate, true)
   assert.equal(paid.license.nextMilestone.name, 'Delivery')
@@ -122,7 +123,7 @@ test('8.3: a send date of today issues the milestone at once; the daily job issu
   const t = await newCompany('issue')
   const tier = await licence(t)
   const [a, b, c] = (await summary(tier)).milestones
-  await s.markPaid((await invoicesOf(t))[0].id, { method: 'Cash', signedCopy: PDF }, ACTOR)
+  await s.markPaid((await invoicesOf(t))[0].id, { method: 'Cash', signedContract: PDF, signedNda: PDF }, ACTOR)
   const todayRes = await s.scheduleMilestone(b.id, { sendOn: day(0), amounts: [{ id: b.id, amount: 400 }] }, ACTOR)
   assert.equal(todayRes.milestones[1].status, 'unpaid', 'issued at once')
   const inv = await invoicesOf(t)
@@ -142,7 +143,7 @@ test('8.3: a send date of today issues the milestone at once; the daily job issu
 test('8.4: marking every milestone paid makes the licence Fully Paid, with no further prompt', async () => {
   const t = await newCompany('full')
   const tier = await licence(t)
-  let result = await s.markPaid((await invoicesOf(t))[0].id, { method: 'Cash', signedCopy: PDF }, ACTOR)
+  let result = await s.markPaid((await invoicesOf(t))[0].id, { method: 'Cash', signedContract: PDF, signedNda: PDF }, ACTOR)
   const next = result.license.nextMilestone.id
   await s.scheduleMilestone(next, { sendOn: day(0), amounts: [{ id: next, amount: 400 }] }, ACTOR)
   const inv = await invoicesOf(t)
@@ -194,7 +195,7 @@ test('8.2: next billing cycle: the current plan stays, the licence starts at the
   assert.equal(upcoming, 1, 'the plan has an upcoming invoice')
   await s.createEnterpriseLicense(t, {
     fee: 1000, licenseName: 'TEST Licence next', productName: 'White Label', licenseIssueDate: day(120),
-    milestones: MILESTONES, contractPdf: PDF, effectiveFrom: 'next_cycle',
+    milestones: MILESTONES, contractPdf: PDF, ndaPdf: PDF, effectiveFrom: 'next_cycle',
   }, ACTOR)
   assert.equal((await subStatus(t, 'active')).kind, 'custom', 'the current plan is still in force')
   const waiting = await subStatus(t, 'scheduled')
@@ -216,7 +217,7 @@ test('8.2: next billing cycle: the current plan stays, the licence starts at the
 test('8.2: chosen time must be in the future, and the licence issue date must be after the start', async () => {
   const t = await newCompany('chosen')
   await paidStandardPlan(t)
-  const base = { fee: 1000, licenseName: 'TEST Licence chosen', productName: 'White Label', milestones: MILESTONES, contractPdf: PDF, effectiveFrom: 'chosen' }
+  const base = { fee: 1000, licenseName: 'TEST Licence chosen', productName: 'White Label', milestones: MILESTONES, contractPdf: PDF, ndaPdf: PDF, effectiveFrom: 'chosen' }
   const past = new Date(Date.now() - 3600000).toISOString()
   await assert.rejects(s.createEnterpriseLicense(t, { ...base, licenseIssueDate: day(120), startsAt: past }, ACTOR), (e) => e.status === 422 && /in the future/.test(e.message))
   const soon = new Date(Date.now() + 2 * 86400000).toISOString()
@@ -236,7 +237,7 @@ test('8.1 limits: numeric limits are stored and enforced once the licence is liv
   assert.deepEqual(stored.maxBranches, { value: 1 })
   assert.deepEqual(stored.maxProducts, { unlimited: true })
   for (let i = 0; i < 3; i++) await query(`INSERT INTO branches (tenant_id, name) VALUES ($1, $2)`, [t, `Limit branch ${i}`])
-  await s.markPaid((await invoicesOf(t))[0].id, { method: 'Cash', signedCopy: PDF }, ACTOR)
+  await s.markPaid((await invoicesOf(t))[0].id, { method: 'Cash', signedContract: PDF, signedNda: PDF }, ACTOR)
   const state = await overLimitState(t)
   assert.ok(state.keys.some((k) => k.key === 'maxBranches'), 'over the numeric limit, so the 48-hour window starts')
 })
@@ -245,7 +246,7 @@ test('8.1 unlimited: no limit is enforced on a licence with unlimited limits', a
   const t = await newCompany('unlimited')
   await licence(t)
   for (let i = 0; i < 3; i++) await query(`INSERT INTO branches (tenant_id, name) VALUES ($1, $2)`, [t, `Free branch ${i}`])
-  await s.markPaid((await invoicesOf(t))[0].id, { method: 'Cash', signedCopy: PDF }, ACTOR)
+  await s.markPaid((await invoicesOf(t))[0].id, { method: 'Cash', signedContract: PDF, signedNda: PDF }, ACTOR)
   assert.equal((await overLimitState(t)).keys.length, 0)
 })
 
@@ -264,7 +265,7 @@ test('8.1: the invoice carries the full payment schedule, and the PDF renders', 
 test('8.4: fully paid sends one confirmation; the incomplete reminder is queued once after the issue date', async () => {
   const t = await newCompany('notices')
   const tier = await licence(t, { milestones: [{ name: 'Whole', amount: 1000 }] })
-  await s.markPaid((await invoicesOf(t))[0].id, { method: 'Cash', signedCopy: PDF }, ACTOR)
+  await s.markPaid((await invoicesOf(t))[0].id, { method: 'Cash', signedContract: PDF, signedNda: PDF }, ACTOR)
   const paidNotes = (await query(`SELECT count(*)::int AS n FROM billing_notifications WHERE tenant_id = $1 AND template = 'licence_fully_paid'`, [t])).rows[0].n
   assert.equal(paidNotes, 1)
 
@@ -280,7 +281,7 @@ test('8.4: fully paid sends one confirmation; the incomplete reminder is queued 
 test('Company Admin view: the plan card shows the licence, its schedule and progress; no next billing date', async () => {
   const t = await newCompany('company view')
   const tier = await licence(t)
-  await s.markPaid((await invoicesOf(t))[0].id, { method: 'Cash', signedCopy: PDF }, ACTOR)
+  await s.markPaid((await invoicesOf(t))[0].id, { method: 'Cash', signedContract: PDF, signedNda: PDF }, ACTOR)
   const view = await companyOverview(t)
   assert.equal(view.plan.type, 'Enterprise License')
   assert.equal(view.plan.nextBillingDate, null, 'one-time licence: no next billing date')
@@ -288,7 +289,7 @@ test('Company Admin view: the plan card shows the licence, its schedule and prog
   assert.equal(view.plan.license.total, 3)
   // The second milestone has no send date until the Super Admin sets one, so it is still not issued.
   assert.deepEqual(view.plan.license.milestones.map((m) => m.status), ['paid', 'scheduled', 'scheduled'])
-  assert.deepEqual(view.plan.license.files, { contract: true, signed: true })
+  assert.deepEqual(view.plan.license.files, { contract: true, nda: true, signedContract: true, signedNda: true })
   assert.match(view.plan.license.licenceId, /^LIC-/)
   assert.equal(view.plan.license.fullyPaid, false)
   assert.equal(view.plan.license.milestones[0].invoiceDisplayId !== null, true)
@@ -312,14 +313,14 @@ test('8.1 Add Company: the company and its licence are saved together, or neithe
   const bad = `TEST Licence atomic refused ${stamp}`
   await assert.rejects(withTransaction(async (client) => {
     const { rows } = await client.query(`INSERT INTO tenants (name, slug) VALUES ($1, $2) RETURNING id`, [bad, `${stamp}-refused`])
-    await s.createEnterpriseLicenseIn(client, rows[0].id, { fee: 0, licenseName: 'x', productName: 'x', licenseIssueDate: day(90), milestones: MILESTONES, contractPdf: PDF }, ACTOR)
+    await s.createEnterpriseLicenseIn(client, rows[0].id, { fee: 0, licenseName: 'x', productName: 'x', licenseIssueDate: day(90), milestones: MILESTONES, contractPdf: PDF, ndaPdf: PDF }, ACTOR)
   }), (e) => e.status === 422)
   assert.equal((await query(`SELECT count(*)::int AS n FROM tenants WHERE name = $1`, [bad])).rows[0].n, 0, 'a refused licence leaves no company behind')
 
   const good = `TEST Licence atomic saved ${stamp}`
   const t = await withTransaction(async (client) => {
     const { rows } = await client.query(`INSERT INTO tenants (name, slug) VALUES ($1, $2) RETURNING id`, [good, `${stamp}-saved`])
-    await s.createEnterpriseLicenseIn(client, rows[0].id, { fee: 1000, licenseName: 'TEST Licence atomic', productName: 'White Label', licenseIssueDate: day(90), milestones: MILESTONES, contractPdf: PDF }, ACTOR)
+    await s.createEnterpriseLicenseIn(client, rows[0].id, { fee: 1000, licenseName: 'TEST Licence atomic', productName: 'White Label', licenseIssueDate: day(90), milestones: MILESTONES, contractPdf: PDF, ndaPdf: PDF }, ACTOR)
     return rows[0].id
   })
   createdTenants.push(t)
@@ -399,10 +400,58 @@ test('8.1 limits on the server: a branch beyond the licence limit is refused; a 
   limits.maxBranches = { value: 1 }
   await licence(t, { limits })
   // The licence is in force once its first milestone is paid (the pending-payment rule), so the limit applies from then.
-  await s.markPaid((await invoicesOf(t))[0].id, { method: 'Cash', signedCopy: PDF }, ACTOR)
+  await s.markPaid((await invoicesOf(t))[0].id, { method: 'Cash', signedContract: PDF, signedNda: PDF }, ACTOR)
   await query(`INSERT INTO branches (tenant_id, name) VALUES ($1, $2)`, [t, 'Only branch'])
   await assert.rejects(assertWithinLimit(t, 'maxBranches'), (e) => e.status >= 400)
   await assert.doesNotReject(assertWithinLimit(t, 'maxProducts'))
+})
+
+
+// ---- Flow 8 documents (NDA added) and the branch-based role limits ---------------------------
+
+test('Documents: the contract and the NDA are stored at creation; both signed copies are stored with the first payment', async () => {
+  const t = await newCompany('documents')
+  const tier = await licence(t)
+  const before = await query(`SELECT kind FROM billing_license_files WHERE tier_id = $1 ORDER BY kind`, [tier])
+  assert.deepEqual(before.rows.map((r) => r.kind), ['contract', 'nda'])
+  await assert.rejects(s.markPaid((await invoicesOf(t))[0].id, { method: 'Cash', signedContract: PDF }, ACTOR), (e) => e.status === 422 && /signed NDA/.test(e.message), 'the signed NDA is required too')
+  assert.equal((await invoicesOf(t))[0].status, 'unpaid', 'nothing is paid until both are uploaded')
+  await s.markPaid((await invoicesOf(t))[0].id, { method: 'Cash', signedContract: PDF, signedNda: PDF }, ACTOR)
+  const after = await query(`SELECT kind FROM billing_license_files WHERE tier_id = $1 ORDER BY kind`, [tier])
+  assert.deepEqual(after.rows.map((r) => r.kind), ['contract', 'nda', 'signed_contract', 'signed_nda'])
+})
+
+test('Documents: a PDF is accepted without a content check, but the upload must be a PDF file of 5 MB or less', async () => {
+  const t = await newCompany('pdf rules')
+  const big = { name: 'big.pdf', data: Buffer.alloc(5 * 1024 * 1024 + 1, 1).toString('base64') }
+  await assert.rejects(licence(t, { contractPdf: big }), (e) => e.status === 422 && /5 MB/.test(e.message))
+  await assert.rejects(licence(t, { ndaPdf: { name: 'nda.docx', data: PDF.data } }), (e) => e.status === 422 && /must be a PDF/.test(e.message))
+  // The content is not checked: any bytes in a .pdf file are accepted.
+  await licence(t, { contractPdf: { name: 'contract.pdf', data: Buffer.from('not really a pdf').toString('base64') } })
+})
+
+test('Limits: branch managers and inventory managers follow the branch limit, whatever is typed', () => {
+  const all = Object.fromEntries(s.LIMIT_KEYS.map((k) => [k, { unlimited: true }]))
+  const two = s.normalizeLimits({ ...all, maxBranches: { value: 2 }, maxBranchManagers: { value: 9 }, maxInventoryManagers: { value: 0 } })
+  assert.deepEqual(two.maxBranchManagers, { value: 2 })
+  assert.deepEqual(two.maxInventoryManagers, { value: 2 })
+  const open = s.normalizeLimits({ ...all, maxBranches: { unlimited: true } })
+  assert.deepEqual(open.maxBranchManagers, { unlimited: true })
+  // Limits can be saved without typing the branch manager and inventory manager limits at all.
+  const { maxBranchManagers, maxInventoryManagers, ...withoutRoles } = all
+  assert.deepEqual(s.normalizeLimits({ ...withoutRoles, maxBranches: { value: 3 } }).maxInventoryManagers, { value: 3 })
+})
+
+test('Limits: an existing plan\'s branch manager limit is read from its branch limit', async () => {
+  const t = await newCompany('derived read')
+  const limits = Object.fromEntries(s.LIMIT_KEYS.map((k) => [k, { unlimited: true }]))
+  limits.maxBranches = { value: 4 }
+  limits.maxBranchManagers = { value: 1 } // an old stored value
+  await licence(t, { limits })
+  await s.markPaid((await invoicesOf(t))[0].id, { method: 'Cash', signedContract: PDF, signedNda: PDF }, ACTOR)
+  const plan = await activeLimits(t)
+  assert.deepEqual(plan.limits.maxBranchManagers, { value: 4 })
+  assert.deepEqual(plan.limits.maxInventoryManagers, { value: 4 })
 })
 
 after(async () => {
