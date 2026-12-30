@@ -726,7 +726,33 @@ async function createEnterpriseLicenseTx(tenantId, input, actor) {
       )
     }
     const tier = await loadTier(client, tierId)
+    // Flow 8.2: an existing company chooses when the licence takes effect. A company with no current plan starts at once.
     const current = await currentSubscription(client, tenantId)
+    const effective = current ? (input.effectiveFrom || 'immediate') : 'immediate'
+    if (!['immediate', 'next_cycle', 'chosen'].includes(effective)) throw httpError(422, 'Choose when the licence takes effect.')
+    const waiting = await currentSubscription(client, tenantId, 'scheduled')
+    if (waiting) {
+      await client.query(`DELETE FROM billing_invoices WHERE subscription_id = $1 AND status = 'upcoming'`, [waiting.id])
+      await client.query(`DELETE FROM billing_subscriptions WHERE id = $1`, [waiting.id])
+    }
+    let startDate = effective === 'next_cycle' ? await nextBillingDate(client, current) : null
+    if (effective === 'next_cycle' && !startDate) startDate = today // a free plan has no billing date: the licence starts now
+    if (effective === 'chosen') {
+      const at = new Date(input.startsAt)
+      if (Number.isNaN(at.getTime())) throw httpError(422, 'Choose the start date and time.')
+      if (at.getTime() <= Date.now()) throw httpError(422, 'The start date and time must be in the future.')
+      startDate = isoDate(at)
+    }
+    if (current && startDate && (effective === 'chosen' || startDate !== today)) {
+      // The licence starts later: the current plan stays in force until then. Nothing is invoiced before the start.
+      if (licenseIssueDate <= startDate) throw httpError(422, 'The licence issue date must be after the start date.')
+      checkDueWithinIssueDate(addDays(startDate, await paymentTerm(client)), licenseIssueDate)
+      const startsAt = effective === 'chosen' ? new Date(input.startsAt).toISOString() : `${startDate}T00:00:00.000Z`
+      const sub = await activate(client, tenantId, tier, startsAt, 'scheduled', actor)
+      await queueNotice(client, { tenantId, key: `plan:${sub.id}`, template: 'plan_changed', vars: { plan: tier.name, effectiveOn: startDate } })
+      await audit(client, actor, 'Enterprise license scheduled', 'tier', tier.id, `${licenseName} (${company.name})`, { tier: current.tierName }, { startsAt, licenseIssueDate })
+      return tier
+    }
     if (current) {
       await client.query(`UPDATE billing_subscriptions SET status = 'ended', ends_at = now() WHERE id = $1`, [current.id])
       await client.query(`UPDATE billing_invoices SET status = 'cancelled', reason = 'Plan changed' WHERE subscription_id = $1 AND status = 'upcoming'`, [current.id])
@@ -990,7 +1016,20 @@ export async function getInvoice(id) {
      FROM billing_audit_log WHERE target_type = 'invoice' AND target_id = $1 ORDER BY created_at DESC`,
     [id],
   )
-  return { ...rows[0], history }
+  // A licence invoice carries the whole payment schedule, so the PDF shows every milestone.
+  const { rows: [owner] } = await query(`SELECT tier_id AS "tierId" FROM billing_license_milestones WHERE invoice_id = $1`, [id])
+  const licenseSchedule = owner ? await scheduleFor(owner.tierId) : null
+  return { ...rows[0], history, licenseSchedule }
+}
+
+async function scheduleFor(tierId) {
+  const summary = await licenseSummary({ query }, tierId)
+  const { rows: [tier] } = await query(`SELECT white_label AS "whiteLabel" FROM billing_tiers WHERE id = $1`, [tierId])
+  return {
+    name: summary.name, fee: summary.fee, issueDate: summary.issueDate,
+    notes: tier?.whiteLabel?.environmentNotes || '',
+    milestones: summary.milestones.map((m) => ({ seq: m.seq, name: m.name, amount: m.amount, sendOn: m.sendOn, dueDate: m.dueDate, status: m.status })),
+  }
 }
 
 async function markPaidTx(id, input, actor) {
@@ -1024,7 +1063,10 @@ async function markPaidTx(id, input, actor) {
     await queueNotice(client, { tenantId: inv.tenant_id, invoiceId: id, key: `paid:${id}`, template: 'paid', vars: { invoiceId: inv.display_id, amount: inv.price, paidDate } })
     await audit(client, actor, 'Invoice marked paid', 'invoice', id, inv.display_id, { status: inv.status }, { status: 'paid', method, paidDate, reference })
     const license = await nextMilestoneAfterPayment(client, id)
-    if (license?.fullyPaid) await audit(client, actor, 'Licence fully paid', 'tier', license.tierId, license.name, null, { fee: license.fee })
+    if (license?.fullyPaid) {
+      await audit(client, actor, 'Licence fully paid', 'tier', license.tierId, license.name, null, { fee: license.fee })
+      await queueNotice(client, { tenantId: inv.tenant_id, key: `licence-paid:${license.tierId}`, template: 'licence_fully_paid', vars: { plan: license.name } })
+    }
     return { id, status: 'paid', license }
   })
 }
@@ -1125,6 +1167,10 @@ async function settleTx(client, now = new Date()) {
     await client.query(`UPDATE billing_subscriptions SET status = 'ended', ends_at = $2 WHERE tenant_id = $1 AND status = 'active'`, [s.tenantId, s.startsAt])
     await client.query(`UPDATE billing_subscriptions SET status = 'active' WHERE id = $1`, [s.id])
     const tier = await loadTier(client, s.tierId)
+    // A licence replaces the recurring plan: its Upcoming invoice is cancelled and no recurring invoices follow (Flow 8.2).
+    if (tier.kind === 'enterprise' && old) {
+      await client.query(`UPDATE billing_invoices SET status = 'cancelled', reason = 'Licence started' WHERE subscription_id = $1 AND status = 'upcoming'`, [old.id])
+    }
     await refreshSnapshot(client, s.id, tier)
     let invoiceId = null
     if (flags?.adjusts && old) {
@@ -1195,6 +1241,17 @@ async function settleTx(client, now = new Date()) {
   }
   // 2b. Enterprise milestones whose send date has come are invoiced (Flow 8.3).
   await issueScheduledMilestones(client, today)
+  // 2c. A licence whose issue date has come with a milestone unpaid: the Company Admin is reminded once (Flow 8.4).
+  const { rows: late } = await client.query(
+    `SELECT t.id, t.tenant_id AS "tenantId", t.name FROM billing_tiers t
+     WHERE t.kind = 'enterprise' AND t.license_issue_date <= $1::date
+       AND EXISTS (SELECT 1 FROM billing_license_milestones m LEFT JOIN billing_invoices i ON i.id = m.invoice_id
+                   WHERE m.tier_id = t.id AND COALESCE(i.status, '') <> 'paid')`,
+    [today],
+  )
+  for (const l of late) {
+    await queueNotice(client, { tenantId: l.tenantId, key: `licence-incomplete:${l.id}`, template: 'licence_incomplete', vars: { plan: l.name } })
+  }
   // 3. Unpaid invoices past their due date become Overdue.
   await client.query(`UPDATE billing_invoices SET status = 'overdue' WHERE status = 'unpaid' AND due_date < $1::date`, [today])
 

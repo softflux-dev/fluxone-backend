@@ -5,6 +5,9 @@ import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { query, pool } from '../../../config/db.js'
 import * as s from './billing.service.js'
+import { overLimitState } from './billing.usage.js'
+import { invoicePdf } from './billing.pdf.js'
+import { companyOverview } from './billing.company.js'
 
 const stamp = Date.now().toString(36)
 const ACTOR = 'Automated test'
@@ -170,6 +173,134 @@ test('8.4: after the issue date with a milestone unpaid, the licence is flagged 
   const tier = await licence(t)
   await query(`UPDATE billing_tiers SET license_issue_date = (now() - interval '1 day')::date WHERE id = $1`, [tier])
   assert.equal((await summary(tier)).incompleteAtIssueDate, true)
+})
+
+// ---- Flow 8.2: existing company, effective date --------------------------------------------
+
+const ALL_LIMITS = Object.fromEntries(s.LIMIT_KEYS.map((k) => [k, 10]))
+async function paidStandardPlan(tenantId, name = 'TEST Licence paid plan') {
+  await s.createCustomTier(tenantId, { name, price: 100, billingCycle: 'monthly', limits: ALL_LIMITS }, ACTOR)
+  const { rows } = await query(`SELECT id FROM billing_tiers WHERE tenant_id = $1 AND name = $2`, [tenantId, name])
+  await s.assignPlan(tenantId, rows[0].id, ACTOR)
+  return rows[0].id
+}
+const subStatus = async (tenantId, status) => (await query(
+  `SELECT id, tier_kind AS kind, starts_at AS "startsAt" FROM billing_subscriptions WHERE tenant_id = $1 AND status = $2`, [tenantId, status])).rows[0] || null
+
+test('8.2: next billing cycle: the current plan stays, the licence starts at the billing date, and its Upcoming invoice is cancelled', async () => {
+  const t = await newCompany('next cycle')
+  await paidStandardPlan(t)
+  const upcoming = (await query(`SELECT count(*)::int AS n FROM billing_invoices WHERE tenant_id = $1 AND status = 'upcoming'`, [t])).rows[0].n
+  assert.equal(upcoming, 1, 'the plan has an upcoming invoice')
+  await s.createEnterpriseLicense(t, {
+    fee: 1000, licenseName: 'TEST Licence next', productName: 'White Label', licenseIssueDate: day(120),
+    milestones: MILESTONES, contractPdf: PDF, effectiveFrom: 'next_cycle',
+  }, ACTOR)
+  assert.equal((await subStatus(t, 'active')).kind, 'custom', 'the current plan is still in force')
+  const waiting = await subStatus(t, 'scheduled')
+  assert.equal(waiting.kind, 'enterprise')
+  assert.equal((await invoicesOf(t)).length, 0, 'nothing invoiced before the start')
+
+  // The billing date comes: the licence starts, the old upcoming invoice is cancelled, the first milestone is issued.
+  await query(`UPDATE billing_subscriptions SET starts_at = now() - interval '1 hour' WHERE id = $1`, [waiting.id])
+  await s.settleBilling()
+  assert.equal((await subStatus(t, 'active')).kind, 'enterprise')
+  const cancelled = (await query(`SELECT count(*)::int AS n FROM billing_invoices WHERE tenant_id = $1 AND status = 'cancelled' AND reason = 'Licence started'`, [t])).rows[0].n
+  assert.equal(cancelled, 1)
+  const ent = await invoicesOf(t)
+  assert.equal(ent.length, 1)
+  assert.equal(ent[0].amount, 300, 'the first milestone is invoiced')
+  assert.equal((await query(`SELECT count(*)::int AS n FROM billing_invoices WHERE tenant_id = $1 AND status = 'upcoming'`, [t])).rows[0].n, 0, 'no recurring invoices')
+})
+
+test('8.2: chosen time must be in the future, and the licence issue date must be after the start', async () => {
+  const t = await newCompany('chosen')
+  await paidStandardPlan(t)
+  const base = { fee: 1000, licenseName: 'TEST Licence chosen', productName: 'White Label', milestones: MILESTONES, contractPdf: PDF, effectiveFrom: 'chosen' }
+  const past = new Date(Date.now() - 3600000).toISOString()
+  await assert.rejects(s.createEnterpriseLicense(t, { ...base, licenseIssueDate: day(120), startsAt: past }, ACTOR), (e) => e.status === 422 && /in the future/.test(e.message))
+  const soon = new Date(Date.now() + 2 * 86400000).toISOString()
+  await assert.rejects(s.createEnterpriseLicense(t, { ...base, licenseIssueDate: day(1), startsAt: soon }, ACTOR), (e) => e.status === 422 && /after the start date/.test(e.message))
+  await s.createEnterpriseLicense(t, { ...base, licenseIssueDate: day(120), startsAt: soon }, ACTOR)
+  const waiting = await subStatus(t, 'scheduled')
+  assert.equal(new Date(waiting.startsAt).toISOString(), soon)
+  assert.equal((await subStatus(t, 'active')).kind, 'custom')
+})
+
+test('8.1 limits: numeric limits are stored and enforced once the licence is live', async () => {
+  const t = await newCompany('limits')
+  const limits = Object.fromEntries(s.LIMIT_KEYS.map((k) => [k, { unlimited: true }]))
+  limits.maxBranches = { value: 1 }
+  const tier = await licence(t, { limits })
+  const stored = (await query(`SELECT limits FROM billing_tiers WHERE id = $1`, [tier])).rows[0].limits
+  assert.deepEqual(stored.maxBranches, { value: 1 })
+  assert.deepEqual(stored.maxProducts, { unlimited: true })
+  for (let i = 0; i < 3; i++) await query(`INSERT INTO branches (tenant_id, name) VALUES ($1, $2)`, [t, `Limit branch ${i}`])
+  await s.markPaid((await invoicesOf(t))[0].id, { method: 'Cash', signedCopy: PDF }, ACTOR)
+  const state = await overLimitState(t)
+  assert.ok(state.keys.some((k) => k.key === 'maxBranches'), 'over the numeric limit, so the 48-hour window starts')
+})
+
+test('8.1 unlimited: no limit is enforced on a licence with unlimited limits', async () => {
+  const t = await newCompany('unlimited')
+  await licence(t)
+  for (let i = 0; i < 3; i++) await query(`INSERT INTO branches (tenant_id, name) VALUES ($1, $2)`, [t, `Free branch ${i}`])
+  await s.markPaid((await invoicesOf(t))[0].id, { method: 'Cash', signedCopy: PDF }, ACTOR)
+  assert.equal((await overLimitState(t)).keys.length, 0)
+})
+
+test('8.1: the invoice carries the full payment schedule, and the PDF renders', async () => {
+  const t = await newCompany('pdf')
+  await licence(t)
+  const inv = await s.getInvoice((await invoicesOf(t))[0].id)
+  assert.equal(inv.licenseSchedule.milestones.length, 3)
+  assert.deepEqual(inv.licenseSchedule.milestones.map((m) => m.amount), [300, 400, 300])
+  assert.equal(inv.licenseSchedule.fee, 1000)
+  const pdf = await invoicePdf({ ...inv, support: { supportEmail: 'a@b.c', supportPhone: '' } })
+  assert.equal(pdf.subarray(0, 4).toString(), '%PDF')
+  assert.ok(pdf.length > 1000)
+})
+
+test('8.4: fully paid sends one confirmation; the incomplete reminder is queued once after the issue date', async () => {
+  const t = await newCompany('notices')
+  const tier = await licence(t, { milestones: [{ name: 'Whole', amount: 1000 }] })
+  await s.markPaid((await invoicesOf(t))[0].id, { method: 'Cash', signedCopy: PDF }, ACTOR)
+  const paidNotes = (await query(`SELECT count(*)::int AS n FROM billing_notifications WHERE tenant_id = $1 AND template = 'licence_fully_paid'`, [t])).rows[0].n
+  assert.equal(paidNotes, 1)
+
+  const u = await newCompany('incomplete')
+  const t2 = await licence(u)
+  await query(`UPDATE billing_tiers SET license_issue_date = (now() - interval '1 day')::date WHERE id = $1`, [t2])
+  await s.settleBilling()
+  await s.settleBilling()
+  const reminders = (await query(`SELECT count(*)::int AS n FROM billing_notifications WHERE tenant_id = $1 AND template = 'licence_incomplete'`, [u])).rows[0].n
+  assert.equal(reminders, 1, 'reminded once, not on every run')
+})
+
+test('Company Admin view: the plan card shows the licence, its schedule and progress; no next billing date', async () => {
+  const t = await newCompany('company view')
+  const tier = await licence(t)
+  await s.markPaid((await invoicesOf(t))[0].id, { method: 'Cash', signedCopy: PDF }, ACTOR)
+  const view = await companyOverview(t)
+  assert.equal(view.plan.type, 'Enterprise License')
+  assert.equal(view.plan.nextBillingDate, null, 'one-time licence: no next billing date')
+  assert.equal(view.plan.license.paidCount, 1)
+  assert.equal(view.plan.license.total, 3)
+  // The second milestone has no send date until the Super Admin sets one, so it is still not issued.
+  assert.deepEqual(view.plan.license.milestones.map((m) => m.status), ['paid', 'scheduled', 'scheduled'])
+  assert.deepEqual(view.plan.license.files, { contract: true, signed: true })
+  assert.match(view.plan.license.licenceId, /^LIC-/)
+  assert.equal(view.plan.license.fullyPaid, false)
+  assert.equal(view.plan.license.milestones[0].invoiceDisplayId !== null, true)
+  assert.ok(tier)
+})
+
+test('Company Admin view: an incomplete licence shows the amber banner after its issue date', async () => {
+  const t = await newCompany('company banner')
+  const tier = await licence(t)
+  await query(`UPDATE billing_tiers SET license_issue_date = (now() - interval '1 day')::date WHERE id = $1`, [tier])
+  const view = await companyOverview(t)
+  assert.ok(view.banners.some((b) => /incomplete at the licence issue date/.test(b.text)))
 })
 
 after(async () => {

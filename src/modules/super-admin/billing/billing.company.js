@@ -1,7 +1,7 @@
 // Company Admin view of billing (spec 7). Read-only. Every query is scoped to the caller's tenant.
 import { query } from '../../../config/db.js'
 import { activeLimits, usageFor, limitView, USAGE_LABELS, overLimitState } from './billing.usage.js'
-import { settleBilling, pendingTierChangeFor } from './billing.service.js'
+import { settleBilling, pendingTierChangeFor, licenseSummary } from './billing.service.js'
 
 const PLAN_KIND_LABEL = { standard: 'Standard', custom: 'Custom', enterprise: 'Enterprise License' }
 
@@ -15,11 +15,14 @@ export async function companyOverview(tenantId) {
   const { rows: [current] } = await query(
     `SELECT s.starts_at AS "startedAt", s.tier_kind AS "kind", t.name, s.price_snapshot::float8 AS price,
             s.billing_cycle_snapshot AS "billingCycle", s.limits_snapshot AS limits,
-            (s.activation_invoice_id IS NOT NULL) AS "pendingPayment"
+            (s.activation_invoice_id IS NOT NULL) AS "pendingPayment", s.tier_id AS "tierId", t.white_label AS "whiteLabel",
+            (SELECT name FROM tenants WHERE id = $1) AS "companyName"
      FROM billing_subscriptions s JOIN billing_tiers t ON t.id = s.tier_id
      WHERE s.tenant_id = $1 AND s.status = 'active'`,
     [tenantId],
   )
+  // Enterprise licence (Flow 8): the badge, the milestone schedule and the payment progress. One-time, so no next billing date.
+  const licence = current?.kind === 'enterprise' ? await licenceView(current.tierId) : null
   const { rows: [scheduled] } = await query(
     `SELECT tier_name AS name, starts_at AS "startsAt" FROM billing_subscriptions WHERE tenant_id = $1 AND status = 'scheduled'`,
     [tenantId],
@@ -59,6 +62,9 @@ export async function companyOverview(tenantId) {
     })
   }
   if (open.overdue > 0) banners.push({ tone: 'red', text: 'You have an overdue invoice.' })
+  if (licence?.incompleteAtIssueDate) {
+    banners.push({ tone: 'amber', text: 'Payment is incomplete at the licence issue date. Please clear the outstanding milestones. Nothing has been blocked.' })
+  }
   if (open.dueSoon > 0) banners.push({ tone: 'amber', text: `Invoice due in ${daysUntil(open.nextDue)} days.` })
   for (const row of usageRows) {
     if (row.limit && !row.limit.unlimited && row.used >= row.limit.value) {
@@ -75,6 +81,7 @@ export async function companyOverview(tenantId) {
       nextBillingDate: next?.issueDate || null,
       // Not in force until its invoice is paid; the previous plan's limits apply until then.
       pendingPayment: Boolean(current.pendingPayment),
+      license: licence,
     } : null,
     scheduled: scheduled || null,
     nextInvoice: next || null,
@@ -82,6 +89,31 @@ export async function companyOverview(tenantId) {
     banners,
     support: { email: settings.supportEmail, phone: settings.supportPhone },
     currency: settings.currency,
+  }
+}
+
+// The licence badge and progress for the company's own licence. Only this company's licence is read.
+async function licenceView(tierId) {
+  const summary = await licenseSummary({ query }, tierId)
+  if (!summary) return null
+  const { rows: [t] } = await query(`SELECT white_label AS "whiteLabel" FROM billing_tiers WHERE id = $1`, [tierId])
+  const files = summary.files
+  return {
+    licenceId: `LIC-${String(tierId).slice(0, 8).toUpperCase()}`,
+    name: summary.name,
+    issueDate: summary.issueDate,
+    deliveryType: summary.deliveryType,
+    productName: t?.whiteLabel?.productName || null,
+    logoUrl: t?.whiteLabel?.logoUrl || null,
+    fee: summary.fee,
+    paidCount: summary.paidCount,
+    total: summary.total,
+    fullyPaid: summary.fullyPaid,
+    incompleteAtIssueDate: summary.incompleteAtIssueDate,
+    milestones: summary.milestones.map((m) => ({
+      seq: m.seq, name: m.name, amount: m.amount, status: m.status, sendOn: m.sendOn, dueDate: m.dueDate, invoiceDisplayId: m.invoiceDisplayId || null,
+    })),
+    files: { contract: Boolean(files.contract), signed: Boolean(files.signed) },
   }
 }
 

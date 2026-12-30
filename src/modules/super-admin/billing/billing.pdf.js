@@ -114,6 +114,36 @@ export function invoicePdf(inv) {
     doc.font('Helvetica')
     y += 34
 
+    // Enterprise licence: the full payment schedule, so every milestone and its price is visible (Flow 8.1).
+    const schedule = inv.licenseSchedule
+    if (schedule?.milestones?.length) {
+      doc.fillColor(INK).font('Helvetica-Bold').fontSize(10).text(`Payment schedule for ${schedule.name}`, M, y)
+      y += 18
+      doc.rect(M, y, W, 22).fill(BAND)
+      doc.fillColor(MUTED).fontSize(8).font('Helvetica-Bold')
+      doc.text('MILESTONE', M + 10, y + 8, { width: 200, characterSpacing: 0.4 })
+      doc.text('SEND DATE', M + 220, y + 8, { width: 90, characterSpacing: 0.4 })
+      doc.text('DUE DATE', M + 320, y + 8, { width: 90, characterSpacing: 0.4 })
+      doc.text('STATUS', M + 420, y + 8, { width: 70, characterSpacing: 0.4 })
+      doc.text('AMOUNT', RIGHT - AMOUNT_W, y + 8, { width: AMOUNT_W - 10, align: 'right', characterSpacing: 0.4 })
+      doc.font('Helvetica')
+      y += 22
+      const LABEL = { scheduled: 'Not issued', unpaid: 'Unpaid', overdue: 'Overdue', paid: 'Paid', cancelled: 'Cancelled' }
+      for (const m of schedule.milestones) {
+        doc.fillColor(INK).fontSize(9)
+        doc.text(`${m.seq}. ${m.name}`, M + 10, y + 7, { width: 200 })
+        doc.text(m.sendOn || '-', M + 220, y + 7, { width: 90 })
+        doc.text(m.dueDate || '-', M + 320, y + 7, { width: 90 })
+        doc.text(LABEL[m.status] || m.status, M + 420, y + 7, { width: 70 })
+        doc.text(money(m.amount), RIGHT - AMOUNT_W, y + 7, { width: AMOUNT_W - 10, align: 'right' })
+        y += 22
+        doc.moveTo(M, y).lineTo(RIGHT, y).strokeColor(LINE).lineWidth(0.5).stroke()
+      }
+      doc.fillColor(MUTED).fontSize(9).text(`Licence fee ${money(schedule.fee)}. Licence issue date ${schedule.issueDate}.`, M, y + 6, { width: W })
+      if (schedule.notes) doc.fillColor(INK).fontSize(9).text(`Notes: ${schedule.notes}`, M, doc.y + 4, { width: W })
+      y = doc.y + 16
+    }
+
     // Payment record, once paid.
     const hasPayment = statusKey === 'paid' && (inv.paidAt || inv.paymentMethod || inv.paymentReference)
     if (hasPayment) {

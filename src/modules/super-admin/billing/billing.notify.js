@@ -53,6 +53,16 @@ const TEMPLATES = {
     subject: `Invoice ${v.invoiceId} has been cancelled`,
     text: `Hello ${v.name}, invoice ${v.invoiceId} of ${money(v.amount)} has been cancelled. Reason: ${v.reason}.`,
   }),
+  // Flow 8.4: the licence issue date has come with milestones still unpaid. Sent once per licence. Nothing is blocked.
+  licence_incomplete: (v) => ({
+    subject: `Payment for ${v.plan} is incomplete`,
+    text: `Hello ${v.name}, the licence issue date for ${v.plan} has been reached, and not all of its milestone payments have been received. Please clear the outstanding milestones. Your access is not affected by this reminder. For questions, contact ${v.supportEmail} or ${v.supportPhone}.`,
+  }),
+  // Flow 8.3: the last milestone has been paid.
+  licence_fully_paid: (v) => ({
+    subject: `${v.plan} is fully paid`,
+    text: `Hello ${v.name}, all milestone payments for ${v.plan} have been received. Thank you. For questions, contact ${v.supportEmail} or ${v.supportPhone}.`,
+  }),
   plan_changed: (v) => ({
     subject: `Your plan has been changed to ${v.plan}`,
     text: `Hello ${v.name}, your plan has been changed to ${v.plan}, effective ${v.effectiveOn}. ${v.detail || ''} For questions, contact ${v.supportEmail} or ${v.supportPhone}.`,
