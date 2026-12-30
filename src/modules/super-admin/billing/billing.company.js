@@ -22,7 +22,7 @@ export async function companyOverview(tenantId) {
     [tenantId],
   )
   // Enterprise licence (Flow 8): the badge, the milestone schedule and the payment progress. One-time, so no next billing date.
-  const licence = current?.kind === 'enterprise' ? await licenceView(current.tierId) : null
+  const licence = current?.kind === 'enterprise' ? await licenceView(current.tierId, current.companyName) : null
   const { rows: [scheduled] } = await query(
     `SELECT tier_name AS name, starts_at AS "startsAt" FROM billing_subscriptions WHERE tenant_id = $1 AND status = 'scheduled'`,
     [tenantId],
@@ -93,14 +93,15 @@ export async function companyOverview(tenantId) {
 }
 
 // The licence badge and progress for the company's own licence. Only this company's licence is read.
-async function licenceView(tierId) {
+async function licenceView(tierId, companyName) {
   const summary = await licenseSummary({ query }, tierId)
   if (!summary) return null
   const { rows: [t] } = await query(`SELECT white_label AS "whiteLabel" FROM billing_tiers WHERE id = $1`, [tierId])
   const files = summary.files
   return {
-    licenceId: `LIC-${String(tierId).slice(0, 8).toUpperCase()}`,
+    licenceId: summary.licenceId,
     name: summary.name,
+    companyName,
     issueDate: summary.issueDate,
     deliveryType: summary.deliveryType,
     productName: t?.whiteLabel?.productName || null,

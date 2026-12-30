@@ -303,6 +303,108 @@ test('Company Admin view: an incomplete licence shows the amber banner after its
   assert.ok(view.banners.some((b) => /incomplete at the licence issue date/.test(b.text)))
 })
 
+// ---- Flow 8.1 Add Company, 8.4 reminders, 8.6 edits, limits on the server --------------------
+
+import { withTransaction } from '../../../config/db.js'
+import { assertWithinLimit } from './billing.usage.js'
+
+test('8.1 Add Company: the company and its licence are saved together, or neither is', async () => {
+  const bad = `TEST Licence atomic refused ${stamp}`
+  await assert.rejects(withTransaction(async (client) => {
+    const { rows } = await client.query(`INSERT INTO tenants (name, slug) VALUES ($1, $2) RETURNING id`, [bad, `${stamp}-refused`])
+    await s.createEnterpriseLicenseIn(client, rows[0].id, { fee: 0, licenseName: 'x', productName: 'x', licenseIssueDate: day(90), milestones: MILESTONES, contractPdf: PDF }, ACTOR)
+  }), (e) => e.status === 422)
+  assert.equal((await query(`SELECT count(*)::int AS n FROM tenants WHERE name = $1`, [bad])).rows[0].n, 0, 'a refused licence leaves no company behind')
+
+  const good = `TEST Licence atomic saved ${stamp}`
+  const t = await withTransaction(async (client) => {
+    const { rows } = await client.query(`INSERT INTO tenants (name, slug) VALUES ($1, $2) RETURNING id`, [good, `${stamp}-saved`])
+    await s.createEnterpriseLicenseIn(client, rows[0].id, { fee: 1000, licenseName: 'TEST Licence atomic', productName: 'White Label', licenseIssueDate: day(90), milestones: MILESTONES, contractPdf: PDF }, ACTOR)
+    return rows[0].id
+  })
+  createdTenants.push(t)
+  assert.equal((await query(`SELECT count(*)::int AS n FROM billing_tiers WHERE tenant_id = $1 AND kind = 'enterprise'`, [t])).rows[0].n, 1)
+  assert.equal((await invoicesOf(t)).length, 1, 'the first milestone is invoiced at once')
+  assert.equal((await query(`SELECT count(*)::int AS n FROM billing_license_files WHERE tenant_id = $1 AND kind = 'contract'`, [t])).rows[0].n, 1)
+})
+
+test('8.6: a live licence is edited (name, branding, delivery, limits, notes), and the edit is logged', async () => {
+  const t = await newCompany('edit')
+  const tier = await licence(t)
+  const before = await summary(tier)
+  const first = before.milestones[0]
+  const limits = Object.fromEntries(s.LIMIT_KEYS.map((k) => [k, { unlimited: true }]))
+  limits.maxBranches = { value: 2 }
+  const after = await s.updateLicense(tier, {
+    licenseName: 'TEST Licence renamed', productName: 'New Product', deliveryType: 'source_code', limits,
+    notes: [{ id: first.id, note: 'Handover in May' }],
+  }, ACTOR)
+  assert.equal(after.name, 'TEST Licence renamed')
+  assert.equal(after.whiteLabel.productName, 'New Product')
+  assert.equal(after.deliveryType, 'source_code')
+  assert.equal(after.milestones[0].note, 'Handover in May')
+  const stored = (await query(`SELECT limits FROM billing_tiers WHERE id = $1`, [tier])).rows[0].limits
+  assert.deepEqual(stored.maxBranches, { value: 2 })
+  const log = (await query(`SELECT count(*)::int AS n FROM billing_audit_log WHERE action = 'Licence edited' AND target_id = $1`, [tier])).rows[0].n
+  assert.equal(log, 1, 'the edit is logged')
+})
+
+test('E16: a fee change rebalances the unissued milestones; the issued invoice keeps its amount', async () => {
+  const t = await newCompany('fee')
+  const tier = await licence(t) // 1000: Advance 300 issued; Delivery 400 and Final handover 300 unissued
+  const issuedBefore = (await invoicesOf(t))[0].amount
+  let v = await s.updateLicense(tier, { fee: 1200 }, ACTOR)
+  assert.equal(v.fee, 1200)
+  assert.deepEqual(v.milestones.map((m) => m.amount), [300, 400, 500], 'the last unissued milestone takes the difference')
+  assert.equal((await invoicesOf(t))[0].amount, issuedBefore, 'the issued invoice is never changed')
+
+  await assert.rejects(s.updateLicense(tier, { fee: 700 }, ACTOR), (e) => e.status === 422 && /leave nothing/.test(e.message))
+  await assert.rejects(s.updateLicense(tier, { fee: 250 }, ACTOR), (e) => e.status === 422 && /already total/.test(e.message))
+
+  const delivery = (await summary(tier)).milestones[1].id
+  v = await s.updateLicense(tier, { fee: 1200, amounts: [{ id: delivery, amount: 600 }] }, ACTOR)
+  assert.deepEqual(v.milestones.map((m) => m.amount), [300, 600, 300])
+  assert.equal(v.milestones.reduce((sum, m) => sum + m.amount, 0), 1200, 'the milestones add up to the fee')
+})
+
+test('8.4: a milestone invoice gets its reminders: 7 and 1 days before due, due today, and overdue on day 1', async () => {
+  const t = await newCompany('reminders')
+  await licence(t)
+  const inv = (await invoicesOf(t))[0].id
+  const templates = async () => (await query(`SELECT template FROM billing_notifications WHERE invoice_id = $1`, [inv])).rows.map((r) => r.template)
+  await query(`UPDATE billing_invoices SET due_date = CURRENT_DATE + 7 WHERE id = $1`, [inv])
+  await s.settleBilling()
+  assert.ok((await templates()).includes('upcoming'), '7 days before due')
+  await query(`UPDATE billing_invoices SET due_date = CURRENT_DATE WHERE id = $1`, [inv])
+  await s.settleBilling()
+  assert.ok((await templates()).includes('due_today'), 'on the due date')
+  await query(`UPDATE billing_invoices SET due_date = CURRENT_DATE - 1 WHERE id = $1`, [inv])
+  await s.settleBilling()
+  assert.ok((await templates()).includes('overdue'), 'overdue on day 1')
+  assert.equal((await query(`SELECT status FROM billing_invoices WHERE id = $1`, [inv])).rows[0].status, 'overdue')
+})
+
+test('Company Admin badge data: the licence carries the company name, licence ID and product name', async () => {
+  const t = await newCompany('badge')
+  await licence(t)
+  const view = await companyOverview(t)
+  assert.equal(view.plan.license.companyName, `TEST Licence badge`)
+  assert.match(view.plan.license.licenceId, /^LIC-/)
+  assert.equal(view.plan.license.productName, 'White Label')
+})
+
+test('8.1 limits on the server: a branch beyond the licence limit is refused; a limit left unlimited is not', async () => {
+  const t = await newCompany('server limit')
+  const limits = Object.fromEntries(s.LIMIT_KEYS.map((k) => [k, { unlimited: true }]))
+  limits.maxBranches = { value: 1 }
+  await licence(t, { limits })
+  // The licence is in force once its first milestone is paid (the pending-payment rule), so the limit applies from then.
+  await s.markPaid((await invoicesOf(t))[0].id, { method: 'Cash', signedCopy: PDF }, ACTOR)
+  await query(`INSERT INTO branches (tenant_id, name) VALUES ($1, $2)`, [t, 'Only branch'])
+  await assert.rejects(assertWithinLimit(t, 'maxBranches'), (e) => e.status >= 400)
+  await assert.doesNotReject(assertWithinLimit(t, 'maxProducts'))
+})
+
 after(async () => {
   if (createdTenants.length) await query(`DELETE FROM tenants WHERE id = ANY($1::uuid[])`, [createdTenants])
   await pool.end()

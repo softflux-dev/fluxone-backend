@@ -17,6 +17,8 @@ import {
   sendAdminDetailsUpdatedEmail, sendAdminEmailChangedEmails, sendCompanyAccessEmail, sendSetPasswordEmail, sendSuperAdminOtpEmail,
 } from '../../mail/mail.service.js'
 import * as m from './superAdmin.model.js'
+import { createEnterpriseLicenseIn } from './billing/billing.service.js'
+import { dispatchPending } from './billing/billing.notify.js'
 import { broadcastTenantBlock } from '../sync/syncHub.js'
 
 export const INVITE_TTL_HOURS = 72
@@ -203,10 +205,16 @@ async function assertUnique(run, { name, adminEmail, exceptTenantId = null, exce
   if (name != null && (await m.nameExists(run, name, exceptTenantId))) throw companyNameExistsError()
 }
 
+// The name recorded on billing history entries, as the billing routes record it.
+async function superAdminName(req) {
+  const admin = await m.findAdminById(req.superAdmin.id)
+  return admin?.name || admin?.email || 'Super Admin'
+}
+
 export async function createCompany(req, res) {
   const {
     name, industry, description, country, state, city, address, currency,
-    adminName, adminEmail, adminPhone, adminDesignation,
+    adminName, adminEmail, adminPhone, adminDesignation, enterpriseLicense,
   } = req.validated.body
   try {
     let token
@@ -234,8 +242,13 @@ export async function createCompany(req, res) {
       )
       token = await issueInvite(run, { userId: u.id, tenantId: t.id })
       await m.logAudit(run, t.id, 'Account Created', 'super_admin', `Set-password link emailed to ${adminEmail}.`)
+      // The licence and its first invoice are saved in this same transaction: a failure leaves no company behind.
+      if (enterpriseLicense) {
+        await createEnterpriseLicenseIn(client, t.id, enterpriseLicense, await superAdminName(req))
+      }
       return m.getCompany(t.id, run)
     })
+    if (enterpriseLicense) await dispatchPending()
     inFlight(sendSetPasswordEmail({ toEmail: adminEmail, recipientName: adminName, companyName: company.name, link: inviteLink(token), expiresInHours: INVITE_TTL_HOURS }))
     return success(res, company, 201)
   } catch (err) {

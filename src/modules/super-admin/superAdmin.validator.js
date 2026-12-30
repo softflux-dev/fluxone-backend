@@ -106,7 +106,9 @@ const createCompanyBody = z.object({
   message: 'Choose a state or province for the selected country.',
 })
 
-export const createCompanySchema = wrap(createCompanyBody)
+// Add Company may save an Enterprise White-Label License with the company, in the same transaction (Flow 8.1).
+// The licence is checked by the billing service, so its fields are passed through here.
+export const createCompanySchema = wrap(createCompanyBody.extend({ enterpriseLicense: z.record(z.string(), z.any()).nullish() }))
 export const updateCompanySchema = wrap(z.object({ ...companyFields, ...adminFields }), z.object({}), idParams)
 export const companyIdSchema = wrap(z.object({}), z.object({}), idParams)
 export const companyLookupSchema = wrap(z.object({}), z.object({}), companyLookupParams)

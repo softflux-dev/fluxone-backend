@@ -59,6 +59,8 @@ router.post('/companies/:companyId/enterprise', wrapped(async (req) =>
 router.post('/milestones/:id/schedule', wrapped(async (req) => s.scheduleMilestone(req.params.id, req.body, await actorOf(req))))
 // Enterprise licences: the list for the Invoices module, and the contract or signed copy PDF.
 router.get('/licenses', wrapped(() => s.listLicenses()))
+// Flow 8.6: edit a live licence (name, branding, notes, delivery type, limits, fee with rebalanced unissued milestones).
+router.patch('/licenses/:tierId', wrapped(async (req) => s.updateLicense(req.params.tierId, req.body, await actorOf(req))))
 router.get('/licenses/:tierId/files/:kind', asyncHandler(async (req, res) => {
   if (!['contract', 'signed'].includes(req.params.kind)) return res.status(404).end()
   const file = await licenseFileContent({ query }, req.params.tierId, req.params.kind)
