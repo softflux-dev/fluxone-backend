@@ -60,8 +60,12 @@ export function invoicePdf(inv) {
     doc.on('end', () => resolve(Buffer.concat(chunks)))
     doc.on('error', reject)
 
-    // Header: title on the left, logo top right.
-    doc.image(LOGO, RIGHT - 78, M, { width: 78 })
+    // Header: title on the left, logo top right. A missing logo file must not stop the invoice from being produced.
+    try {
+      doc.image(LOGO, RIGHT - 78, M, { width: 78 })
+    } catch (err) {
+      console.error('[billing] invoice logo not drawn:', err.message)
+    }
     doc.fillColor(MUTED).fontSize(9).text('INVOICE', M, M + 4, { characterSpacing: 0.6 })
     doc.fillColor(INK).font('Helvetica-Bold').fontSize(22).text(inv.displayId || '', M, M + 18)
     doc.font('Helvetica')

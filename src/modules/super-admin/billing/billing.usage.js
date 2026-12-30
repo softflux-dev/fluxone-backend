@@ -33,6 +33,55 @@ export async function activeLimits(tenantId, db = query) {
 
 // Counts per rule: active branches; active employees per role; products (a variant counts once: its
 // children are not counted); bundles. Local Admin and Company Admin are not counted (D8).
+// Shapes the counts for one company from its rows. usageFor and usageForMany both use it, so they always agree.
+function shapeUsage({ branches = 0, byRole = {}, products = 0, bundles = 0 }) {
+  const usage = {
+    maxBranches: branches,
+    maxBranchManagers: byRole.branch_manager || 0,
+    maxInventoryManagers: byRole.inventory_manager || 0,
+    maxCashiers: byRole.cashier || 0,
+    maxProducts: products,
+    maxBundles: bundles,
+  }
+  usage.maxTotalEmployees = usage.maxBranchManagers + usage.maxInventoryManagers + usage.maxCashiers
+  return usage
+}
+
+// Usage for many companies in three set-based queries (the Super Admin plan list). Same counts as usageFor.
+// Returns { [tenantId]: usage }.
+export async function usageForMany(tenantIds, db = query) {
+  const ids = [...new Set(tenantIds)]
+  if (!ids.length) return {}
+  const branches = await db(`SELECT tenant_id, count(*)::int AS n FROM branches WHERE tenant_id = ANY($1::uuid[]) AND status = 'open' GROUP BY tenant_id`, [ids])
+  const roles = await db(
+    `SELECT u.tenant_id, r.slug, count(*)::int AS n FROM users u JOIN roles r ON r.id = u.role_id
+     LEFT JOIN branches b ON b.id = u.branch_id
+     WHERE u.tenant_id = ANY($1::uuid[]) AND u.is_active = true AND r.slug IN ('branch_manager', 'inventory_manager', 'cashier')
+       AND (u.branch_id IS NULL OR b.status = 'open')
+     GROUP BY u.tenant_id, r.slug`,
+    [ids],
+  )
+  const products = await db(
+    `SELECT p.tenant_id, count(*) FILTER (WHERE p.type = 'bundle')::int AS bundles,
+            count(*) FILTER (WHERE p.type <> 'bundle' AND p.parent_id IS NULL)::int AS products
+     FROM products p
+     WHERE p.tenant_id = ANY($1::uuid[]) AND p.status = 'active'
+       AND (p.branch_id IS NULL OR p.branch_id IN (SELECT b.id FROM branches b WHERE b.tenant_id = p.tenant_id AND b.status = 'open'))
+     GROUP BY p.tenant_id`,
+    [ids],
+  )
+  const branchOf = Object.fromEntries(branches.rows.map((r) => [r.tenant_id, r.n]))
+  const rolesOf = {}
+  for (const r of roles.rows) (rolesOf[r.tenant_id] ||= {})[r.slug] = r.n
+  const productsOf = Object.fromEntries(products.rows.map((r) => [r.tenant_id, r]))
+  return Object.fromEntries(ids.map((id) => [id, shapeUsage({
+    branches: branchOf[id] || 0,
+    byRole: rolesOf[id] || {},
+    products: productsOf[id]?.products || 0,
+    bundles: productsOf[id]?.bundles || 0,
+  })]))
+}
+
 export async function usageFor(tenantId, db = query) {
   // Run one query at a time: a transaction client cannot run queries in parallel.
   const branches = await db(`SELECT count(*)::int AS n FROM branches WHERE tenant_id = $1 AND status = 'open'`, [tenantId])
@@ -51,17 +100,12 @@ export async function usageFor(tenantId, db = query) {
        AND (branch_id IS NULL OR branch_id IN (SELECT id FROM branches WHERE tenant_id = $1 AND status = 'open'))`,
     [tenantId],
   )
-  const byRole = Object.fromEntries(roles.rows.map((r) => [r.slug, r.n]))
-  const usage = {
-    maxBranches: branches.rows[0].n,
-    maxBranchManagers: byRole.branch_manager || 0,
-    maxInventoryManagers: byRole.inventory_manager || 0,
-    maxCashiers: byRole.cashier || 0,
-    maxProducts: products.rows[0].products,
-    maxBundles: products.rows[0].bundles,
-  }
-  usage.maxTotalEmployees = usage.maxBranchManagers + usage.maxInventoryManagers + usage.maxCashiers
-  return usage
+  return shapeUsage({
+    branches: branches.rows[0].n,
+    byRole: Object.fromEntries(roles.rows.map((r) => [r.slug, r.n])),
+    products: products.rows[0].products,
+    bundles: products.rows[0].bundles,
+  })
 }
 
 export function limitView(stored) {
@@ -170,10 +214,12 @@ export function overKeys(plan, usage) {
     .map(([k]) => k)
 }
 
+// The grace-period email (spec 8). It tells the Company Admin the deadline, after which the system blocks the excess.
 async function queueOverLimitStarted(tx, tenantId, key, since, planName) {
+  const blockAt = new Date(since.getTime() + OVER_LIMIT_HOURS * 3600000)
   await queueNotice(tx, {
     tenantId, key: `overlimit-start:${tenantId}:${key}:${since.toISOString()}`, template: 'over_limit_started',
-    vars: { item: USAGE_LABELS[key], plan: planName, hours: OVER_LIMIT_HOURS },
+    vars: { item: USAGE_LABELS[key], plan: planName, hours: OVER_LIMIT_HOURS, blockAt: `${blockAt.toISOString().replace('T', ' ').slice(0, 16)} UTC` },
   })
 }
 

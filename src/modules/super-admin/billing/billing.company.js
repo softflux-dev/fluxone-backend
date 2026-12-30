@@ -1,12 +1,12 @@
 // Company Admin view of billing (spec 7). Read-only. Every query is scoped to the caller's tenant.
 import { query } from '../../../config/db.js'
 import { activeLimits, usageFor, limitView, USAGE_LABELS, overLimitState } from './billing.usage.js'
-import { settleBilling, pendingTierChangeFor, licenseSummary } from './billing.service.js'
+import { settleSoon, pendingTierChangeFor, licenseSummary } from './billing.service.js'
 
 const PLAN_KIND_LABEL = { standard: 'Standard', custom: 'Custom', enterprise: 'Enterprise License' }
 
 export async function companyOverview(tenantId) {
-  await settleBilling()
+  settleSoon()
   const plan = await activeLimits(tenantId)
   const usage = await usageFor(tenantId)
   const { rows: [settings] } = await query(
@@ -131,7 +131,7 @@ function daysUntil(dateStr) {
 }
 
 export async function companyInvoices(tenantId, { status, page = 1 } = {}) {
-  await settleBilling()
+  settleSoon()
   const limit = 10
   const offset = (Math.max(1, Number(page)) - 1) * limit
   // status=history: every invoice except the upcoming one (the Upcoming card shows that one).
@@ -154,7 +154,7 @@ export async function companyInvoices(tenantId, { status, page = 1 } = {}) {
 }
 
 export async function companyInvoice(tenantId, id) {
-  await settleBilling()
+  settleSoon()
   const { rows } = await query(
     `SELECT i.id, i.display_id AS "displayId", tn.name AS "companyName", i.plan_name AS "planName", i.invoice_type AS "type",
             i.period_start::text AS "periodStart", i.period_end::text AS "periodEnd",
