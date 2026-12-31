@@ -18,6 +18,7 @@ import {
 } from '../../mail/mail.service.js'
 import * as m from './superAdmin.model.js'
 import { createEnterpriseLicenseIn } from './billing/billing.service.js'
+import { checkFile, createRequirementIn, notesHaveContent, sanitizeNotes } from './requirements/requirements.service.js'
 import { dispatchPending } from './billing/billing.notify.js'
 import { broadcastTenantBlock } from '../sync/syncHub.js'
 
@@ -214,10 +215,11 @@ async function superAdminName(req) {
 export async function createCompany(req, res) {
   const {
     name, industry, description, country, state, city, address, currency,
-    adminName, adminEmail, adminPhone, adminDesignation, enterpriseLicense,
+    adminName, adminEmail, adminPhone, adminDesignation, enterpriseLicense, requirement,
   } = req.validated.body
   try {
     let token
+    let requirementSkippedFiles = []
     const company = await withTransaction(async (client) => {
       await consumeAccountEmailVerification(client, req.validated.body.emailVerificationId,
         accountEmailBinding(req, 'company', req.validated.body))
@@ -246,11 +248,21 @@ export async function createCompany(req, res) {
       if (enterpriseLicense) {
         await createEnterpriseLicenseIn(client, t.id, enterpriseLicense, await superAdminName(req))
       }
+      // Requirement notes (Enterprise only) are saved in this transaction too. No notes and no valid file: no entry.
+      if (enterpriseLicense && requirement) {
+        const checked = (requirement.files || []).map(checkFile)
+        if (notesHaveContent(sanitizeNotes(requirement.notes || '')) || checked.some((c) => c.ok)) {
+          const out = await createRequirementIn(client, t.id, requirement, await superAdminName(req))
+          requirementSkippedFiles = out.skippedFiles
+        } else {
+          requirementSkippedFiles = checked.filter((c) => !c.ok).map((c) => ({ name: c.name, reason: c.reason }))
+        }
+      }
       return m.getCompany(t.id, run)
     })
     if (enterpriseLicense) await dispatchPending()
     inFlight(sendSetPasswordEmail({ toEmail: adminEmail, recipientName: adminName, companyName: company.name, link: inviteLink(token), expiresInHours: INVITE_TTL_HOURS }))
-    return success(res, company, 201)
+    return success(res, { ...company, requirementSkippedFiles }, 201)
   } catch (err) {
     if (err?.apiCode === 'COMPANY_NAME_EXISTS') return fail(res, err.message, err.status, { code: err.apiCode })
     if (err.code === 'ACCOUNT_EMAIL_VERIFICATION') return fail(res, err.message, err.status, { code: err.code })
