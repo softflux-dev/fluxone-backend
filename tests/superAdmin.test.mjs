@@ -119,6 +119,14 @@ test('http: protected routes need a token; bad input is rejected before the data
   const base = `http://127.0.0.1:${server.address().port}/api`
   try {
     assert.equal((await fetch(`${base}/super-admin/companies`)).status, 401)
+    const otpPath = 'email-verification/00000000-0000-4000-8000-000000000001/verify'
+    for (const scope of ['super-admin', 'admin/branches', 'branch/staff']) {
+      const response = await fetch(`${base}/${scope}/${otpPath}`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ otp: '123456' }),
+      })
+      assert.equal(response.status, 401, scope)
+    }
+    assert.equal((await fetch(`${base}/account-email-verification/00000000-0000-4000-8000-000000000001`)).status, 404)
     const bad = await fetch(`${base}/super-admin/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"email":"x","password":"1"}' })
     assert.equal(bad.status, 422)
     assert.equal((await fetch(`${base}/auth/set-password/short`)).status, 422)

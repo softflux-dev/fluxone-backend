@@ -518,6 +518,11 @@ export async function createStockTransfer(tenantId, event) {
 
 // Shared WHERE for ledger list — AND logic across all applied filters.
 // Variant type/value match child SKU option rows (product_variant_options).
+const STOCK_OUT_SQL = `(
+  l.movement_type IN ('out', 'damaged', 'expired')
+  OR (l.movement_type IN ('adjustment', 'other') AND l.quantity < 0)
+)`
+
 const LEDGER_LIST_WHERE = `
   WHERE l.tenant_id = $1
     AND ($2::text[] IS NULL OR l.movement_type = ANY($2::text[]))
@@ -560,6 +565,7 @@ const LEDGER_LIST_WHERE = `
     AND ($15::text IS NULL OR l.movement_type <> 'in' OR l.control_source = $15)
     -- Sale filter: only POS-origin out movements
     AND ($16::boolean IS NOT TRUE OR l.pos_event_id IS NOT NULL)
+    AND ($17::boolean IS NOT TRUE OR ${STOCK_OUT_SQL})
 `
 
 function ledgerFilterParams(filters = {}, overrides = {}) {
@@ -603,6 +609,7 @@ function ledgerFilterParams(filters = {}, overrides = {}) {
     filters.variantValueId || null,
     controlSourceForIn,
     posEventIdNotNull,
+    filters.stockOutOnly === true,
   ]
 }
 
@@ -716,10 +723,13 @@ export async function getControlSummary(tenantId, filters = {}) {
     tenantId,
     `
       SELECT
-        COALESCE(sum(l.quantity) FILTER (WHERE l.movement_type = 'in'), 0)::numeric AS "stockInToday",
+        COALESCE(sum(l.quantity) FILTER (
+          WHERE l.movement_type = 'in'
+             OR (l.movement_type IN ('adjustment', 'other') AND l.quantity > 0)
+        ), 0)::numeric AS "stockInToday",
         COALESCE(
           sum(ABS(l.quantity)) FILTER (
-            WHERE l.movement_type IN ('out', 'damaged', 'expired', 'other')
+            WHERE ${STOCK_OUT_SQL}
           ),
           0
         )::numeric AS "stockOutToday"
@@ -774,6 +784,7 @@ export async function getControlSummary(tenantId, filters = {}) {
       SELECT
         count(*) FILTER (WHERE l.movement_type = 'in')::int AS "in",
         count(*) FILTER (WHERE l.movement_type = 'out')::int AS "out",
+        count(*) FILTER (WHERE ${STOCK_OUT_SQL})::int AS "stockOutCount",
         count(*) FILTER (WHERE l.movement_type = 'adjustment')::int AS "adjustment",
         count(*) FILTER (WHERE l.movement_type = 'damaged')::int AS "damaged",
         count(*) FILTER (WHERE l.movement_type = 'expired')::int AS "expired",
@@ -829,8 +840,7 @@ export async function getControlSummary(tenantId, filters = {}) {
       const adjustmentStockIn = Number(tabCounts.adjustmentStockIn) || 0
       return {
         in: Number(tabCounts.in) || 0,
-        // Stock Out badge = POS out + Adjustment stock-out reasons
-        out: outOnly + damaged + expired + other,
+        out: Number(tabCounts.stockOutCount) || 0,
         outOnly,
         // Adjustment tab badge = adjust + out-reasons + tagged stock-in
         adjustment: adjustmentOnly + damaged + expired + other + adjustmentStockIn,
@@ -870,6 +880,17 @@ export async function listLedger(tenantId, filters = {}) {
         l.product_id AS "productId",
         l.movement_type AS "movementType",
         l.quantity,
+        -- Undo later movements across all tabs, independent of the selected page and filters.
+        p.quantity - COALESCE((
+          SELECT sum(CASE
+            WHEN later.movement_type IN ('in', 'adjustment', 'other') THEN later.quantity
+            WHEN later.movement_type = 'transfer' THEN 0
+            ELSE -abs(later.quantity)
+          END)
+          FROM inventory_ledger later
+          WHERE later.tenant_id = l.tenant_id AND later.product_id = l.product_id
+            AND (later.created_at, later.id) > (l.created_at, l.id)
+        ), 0) AS "updatedStock",
         l.scale,
         l.reason,
         l.created_at AS "createdAt",
@@ -931,12 +952,18 @@ export async function listLedger(tenantId, filters = {}) {
         LIMIT 1
       ) sale ON true
       ${LEDGER_LIST_WHERE}
-      ORDER BY l.created_at DESC
-      LIMIT $17 OFFSET $18
+      ORDER BY l.created_at DESC, l.id DESC
+      LIMIT $18 OFFSET $19
     `,
     [...filterParams, limit, offset],
   )
-  return { items: rows, total: countRows[0]?.total || 0, page, limit }
+  const items = rows.map((row) => {
+    const stockChange = onHandDelta(row.movementType, row.quantity)
+    const updatedStock = Number(row.updatedStock)
+    const previousStock = Number((updatedStock - stockChange).toFixed(3))
+    return { ...row, previousStock, stockChange, updatedStock }
+  })
+  return { items, total: countRows[0]?.total || 0, page, limit }
 }
 
 export async function getLedgerById(tenantId, id, client = null, { branchId = null } = {}) {
@@ -1116,6 +1143,10 @@ export async function insertLedgerEventInTx(client, tenantId, event) {
 
   const scale = String(event.scale || productRow?.scale || 'unit').trim() || 'unit'
 
+  // System jobs and unscoped imports can omit branchId. Use the locked product's branch.
+  if (!event.branchId && productRow.branchId && event.movementType !== MOVEMENT_TYPES.TRANSFER) {
+    event = { ...event, branchId: productRow.branchId }
+  }
   const destinationBranchId = event.toBranchId || event.branchId || null
   if (event.movementType === MOVEMENT_TYPES.IN && destinationBranchId) {
     await assertBranchExists(client, tenantId, destinationBranchId)
@@ -1279,6 +1310,23 @@ export async function insertLedgerLines(tenantId, events) {
   })
 }
 
+// Apply a correction once, under the same locks and transaction as the ledger write.
+async function applyCorrection(client, tenantId, existing, product, delta) {
+  if (!delta) return
+  await applyOnHand(client, tenantId, existing.productId, delta)
+  await applyPriceLayersForMovement(client, tenantId, {
+    productId: existing.productId,
+    delta,
+    preferLedgerId: existing.id,
+  })
+  const branchId = existing.movementType === MOVEMENT_TYPES.IN
+    ? existing.toBranchId || product.branchId
+    : product.branchId
+  if (!branchId) return
+  await adjustBranchInventory(client, tenantId, branchId, existing.productId, delta)
+  ;(client.afterCommit ||= []).push(() => broadcastSyncRequired(tenantId, branchId, 'stock'))
+}
+
 export async function updateLedgerEvent(
   tenantId,
   id,
@@ -1353,7 +1401,7 @@ export async function updateLedgerEvent(
       onHandDelta(existing.movementType, nextQuantity) -
       onHandDelta(existing.movementType, existing.quantity)
 
-    await lockProduct(client, tenantId, existing.productId)
+    const product = await lockProduct(client, tenantId, existing.productId)
     if (delta < 0) {
       await assertSufficientStock(client, tenantId, existing.productId, Math.abs(delta))
     }
@@ -1373,26 +1421,7 @@ export async function updateLedgerEvent(
       params,
     )
     const updated = rows[0]
-    await applyOnHand(client, tenantId, existing.productId, delta)
-    await applyPriceLayersForMovement(client, tenantId, {
-      productId: existing.productId,
-      delta,
-      preferLedgerId: existing.id,
-    })
-
-    // Reverse/apply branch allocation when stock-in was received at a branch
-    if (existing.toBranchId && 'quantity' in payload) {
-      const branchDelta = Math.abs(Number(nextQuantity)) - Math.abs(Number(existing.quantity))
-      if (branchDelta) {
-        await adjustBranchInventory(
-          client,
-          tenantId,
-          existing.toBranchId,
-          existing.productId,
-          branchDelta,
-        )
-      }
-    }
+    await applyCorrection(client, tenantId, existing, product, delta)
 
     return updated
   })
@@ -1416,8 +1445,8 @@ export async function deleteLedgerEvent(
       ? -onHandDelta(existing.movementType, existing.quantity)
       : 0
 
+    const product = reverseOnHand ? await lockProduct(client, tenantId, existing.productId) : null
     if (reverseOnHand) {
-      await lockProduct(client, tenantId, existing.productId)
       if (reverseDelta < 0) {
         await assertSufficientStock(client, tenantId, existing.productId, Math.abs(reverseDelta))
       }
@@ -1430,21 +1459,7 @@ export async function deleteLedgerEvent(
       [id],
     )
     if (rowCount > 0 && reverseOnHand) {
-      await applyOnHand(client, tenantId, existing.productId, reverseDelta)
-      await applyPriceLayersForMovement(client, tenantId, {
-        productId: existing.productId,
-        delta: reverseDelta,
-        preferLedgerId: existing.id,
-      })
-      if (existing.toBranchId && existing.movementType === MOVEMENT_TYPES.IN) {
-        await adjustBranchInventory(
-          client,
-          tenantId,
-          existing.toBranchId,
-          existing.productId,
-          -Math.abs(Number(existing.quantity)),
-        )
-      }
+      await applyCorrection(client, tenantId, existing, product, reverseDelta)
     }
     return rowCount > 0
   })
@@ -1489,6 +1504,7 @@ export async function processDueExpirations(tenantId, createdBy = null, { branch
       if (expireQty > 0) {
         await insertLedgerEventInTx(client, tenantId, {
           productId: row.productId,
+          branchId: product.branchId,
           movementType: MOVEMENT_TYPES.EXPIRED,
           quantity: expireQty,
           scale: row.scale || 'unit',

@@ -1,6 +1,8 @@
+import { consumeAccountEmailVerification } from '../../services/accountEmailVerification.js'
+import { accountEmailBinding } from '../accountEmailVerification.routes.js'
 import bcrypt from 'bcryptjs'
 import crypto from 'node:crypto'
-import { withTransaction } from '../../config/db.js'
+import { query, withTransaction } from '../../config/db.js'
 import { BCRYPT_COST, ROLE_IDS, ROLES } from '../../config/constants.js'
 import { fail, failFromError, success } from '../../utils/response.util.js'
 import { assertIdentityAvailable } from '../../utils/identity.util.js'
@@ -15,6 +17,9 @@ import {
   sendAdminDetailsUpdatedEmail, sendAdminEmailChangedEmails, sendCompanyAccessEmail, sendSetPasswordEmail, sendSuperAdminOtpEmail,
 } from '../../mail/mail.service.js'
 import * as m from './superAdmin.model.js'
+import { createEnterpriseLicenseIn } from './billing/billing.service.js'
+import { checkFile, createRequirementIn, notesHaveContent, sanitizeNotes } from './requirements/requirements.service.js'
+import { dispatchPending } from './billing/billing.notify.js'
 import { broadcastTenantBlock } from '../sync/syncHub.js'
 
 export const INVITE_TTL_HOURS = 72
@@ -180,6 +185,16 @@ export async function companyHistory(req, res) {
   return success(res, await m.listHistory(req.validated.params.id))
 }
 
+export async function setWhiteLabelLogo(req, res) {
+  if (!req.file) return fail(res, 'Choose a logo image (JPG, PNG or WebP).', 422)
+  const logoUrl = resolveUploadUrl(req.file)
+  if (!logoUrl) return fail(res, 'Could not save the logo.', 422)
+  const company = await m.getCompany(req.validated.params.id)
+  if (!company) return fail(res, 'Company not found', 404)
+  await query('UPDATE tenants SET logo_url = $1 WHERE id = $2', [logoUrl, company.id])
+  return success(res, { logoUrl })
+}
+
 async function assertUnique(run, { name, adminEmail, exceptTenantId = null, exceptUserId = null, emailConflictMessage = DUPLICATE_MESSAGE }) {
   if (adminEmail) {
     try {
@@ -191,14 +206,23 @@ async function assertUnique(run, { name, adminEmail, exceptTenantId = null, exce
   if (name != null && (await m.nameExists(run, name, exceptTenantId))) throw companyNameExistsError()
 }
 
+// The name recorded on billing history entries, as the billing routes record it.
+async function superAdminName(req) {
+  const admin = await m.findAdminById(req.superAdmin.id)
+  return admin?.name || admin?.email || 'Super Admin'
+}
+
 export async function createCompany(req, res) {
   const {
     name, industry, description, country, state, city, address, currency,
-    adminName, adminEmail, adminPhone, adminDesignation,
+    adminName, adminEmail, adminPhone, adminDesignation, enterpriseLicense, requirement,
   } = req.validated.body
   try {
     let token
+    let requirementSkippedFiles = []
     const company = await withTransaction(async (client) => {
+      await consumeAccountEmailVerification(client, req.validated.body.emailVerificationId,
+        accountEmailBinding(req, 'company', req.validated.body))
       const run = (sql, params) => client.query(sql, params)
       // One writer at a time so two simultaneous requests cannot both pass the duplicate check.
       await run(`SELECT pg_advisory_xact_lock(hashtext('super-admin:company-identity'))`)
@@ -220,12 +244,28 @@ export async function createCompany(req, res) {
       )
       token = await issueInvite(run, { userId: u.id, tenantId: t.id })
       await m.logAudit(run, t.id, 'Account Created', 'super_admin', `Set-password link emailed to ${adminEmail}.`)
+      // The licence and its first invoice are saved in this same transaction: a failure leaves no company behind.
+      if (enterpriseLicense) {
+        await createEnterpriseLicenseIn(client, t.id, enterpriseLicense, await superAdminName(req))
+      }
+      // Requirement notes (Enterprise only) are saved in this transaction too. No notes and no valid file: no entry.
+      if (enterpriseLicense && requirement) {
+        const checked = (requirement.files || []).map(checkFile)
+        if (notesHaveContent(sanitizeNotes(requirement.notes || '')) || checked.some((c) => c.ok)) {
+          const out = await createRequirementIn(client, t.id, requirement, await superAdminName(req))
+          requirementSkippedFiles = out.skippedFiles
+        } else {
+          requirementSkippedFiles = checked.filter((c) => !c.ok).map((c) => ({ name: c.name, reason: c.reason }))
+        }
+      }
       return m.getCompany(t.id, run)
     })
+    if (enterpriseLicense) await dispatchPending()
     inFlight(sendSetPasswordEmail({ toEmail: adminEmail, recipientName: adminName, companyName: company.name, link: inviteLink(token), expiresInHours: INVITE_TTL_HOURS }))
-    return success(res, company, 201)
+    return success(res, { ...company, requirementSkippedFiles }, 201)
   } catch (err) {
     if (err?.apiCode === 'COMPANY_NAME_EXISTS') return fail(res, err.message, err.status, { code: err.apiCode })
+    if (err.code === 'ACCOUNT_EMAIL_VERIFICATION') return fail(res, err.message, err.status, { code: err.code })
     return failFromError(res, err, 'Could not create the company')
   }
 }

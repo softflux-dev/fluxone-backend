@@ -1,3 +1,5 @@
+import { accountEmailBinding } from '../../accountEmailVerification.routes.js'
+import { assertRoleWithinLimit } from '../../super-admin/billing/billing.usage.js'
 import bcrypt from 'bcryptjs'
 import { z } from 'zod'
 import {
@@ -131,8 +133,10 @@ export async function createStaff(req, res) {
 
   try {
     const passwordHash = await bcrypt.hash(temporaryPassword || body.password, BCRYPT_COST)
+    await assertRoleWithinLimit(req.tenantId, body.role)
     const created = await createStaffUser(req.tenantId, {
       ...body,
+      emailVerification: accountEmailBinding(req, 'staff', body),
       role: body.role,
       roleId: ROLE_IDS[body.role],
       passwordHash,
@@ -354,6 +358,9 @@ export async function patchStaffStatus(req, res) {
   const before = await getStaffById(req.tenantId, req.validated.params.id, {
     branchId: bmBranchFilter(req),
   })
+  if (req.validated.body.status === 'active' && before && before.status !== 'active') {
+    await assertRoleWithinLimit(req.tenantId, before.role)
+  }
   const row = await setStaffStatus(
     req.tenantId,
     req.validated.params.id,

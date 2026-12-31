@@ -1,3 +1,4 @@
+import { productPurchaseSql } from '../../inventory-manager/products/product.shared.js'
 import { reportStatuses, reportableLine, reportLineSign } from '../../../utils/salesReporting.sql.js'
 import { tenantClientQuery, tenantQuery, withTransaction } from '../../../config/db.js'
 import {
@@ -22,9 +23,10 @@ function mapProductRow(row) {
     discountPercent,
     taxPct,
   )
-  const marginAmount = actualMarginAmount(baseCost, sellingPrice)
-  const marginPercent = actualMarginPercent(baseCost, sellingPrice)
+  const marginAmount = actualMarginAmount(baseCost, discounted)
+  const marginPercent = actualMarginPercent(baseCost, discounted)
   const unitsSold = Number(row.unitsSold) || 0
+  const totalTax = Number(row.totalTax) || 0
   const totalRevenue = Number(row.totalRevenue) || 0
 
   return {
@@ -59,8 +61,8 @@ function mapProductRow(row) {
     profitPercent: marginPercent,
     unitsSold,
     totalRevenue,
-    totalTax: Number(row.totalTax) || 0,
-    totalProfit: Math.round((totalRevenue - unitsSold * baseCost) * 100) / 100,
+    totalTax,
+    totalProfit: Math.round((totalRevenue - totalTax - unitsSold * baseCost) * 100) / 100,
     finalPrice,
     status: row.status || 'open',
   }
@@ -71,8 +73,9 @@ function sortClause(sort) {
     case 'top_sales':
     case 'all':
       return 'COALESCE(sales.units, 0) DESC, p.name ASC'
-   case 'top_profit':
-  return '(p.selling_price - p.purchase_price) / NULLIF(p.purchase_price, 0) DESC NULLS LAST, p.name ASC'
+    case 'top_profit':
+      return `(ROUND(p.selling_price * (1 - COALESCE(p.discount_percent, o.percent, 0) / 100.0), 2)
+        - ${productPurchaseSql}) / NULLIF(${productPurchaseSql}, 0) DESC NULLS LAST, p.name ASC`
     case 'slow_moving':
       return 'COALESCE(sales.units, 0) ASC, p.name ASC'
     default:
@@ -121,7 +124,7 @@ export async function listTaxProfitProducts(tenantId, filters = {}) {
         c.name AS "categoryName",
         p.subcategory_id AS "subcategoryId",
         sc.name AS "subcategoryName",
-        p.purchase_price AS "baseCost",
+        ${productPurchaseSql} AS "baseCost",
         p.selling_price AS "sellingPrice",
         COALESCE(p.discount_percent, o.percent, 0) AS "discountPercent",
         COALESCE(p.profit_percent, 0) AS "profitPct",
@@ -406,10 +409,10 @@ export async function bulkSetProfitPercent(tenantId, productIds, profitPercent) 
       client,
       tenantId,
       `
-        UPDATE products
+        UPDATE products AS p
         SET
           profit_percent = $2::numeric,
-          selling_price = ROUND(purchase_price * (1 + ($2::numeric / 100)), 2),
+          selling_price = ROUND((${productPurchaseSql}) * (1 + ($2::numeric / 100)), 2),
           updated_at = now()
         WHERE tenant_id = $1
           AND id = ANY($3::uuid[])

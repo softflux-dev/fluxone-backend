@@ -13,6 +13,7 @@ const AUTH_USER_SELECT = `
     u.email,
     u.password_hash AS "passwordHash",
     u.is_active AS "isActive",
+    u.plan_blocked_by AS "planBlockedBy",
     r.slug AS role,
     t.slug AS "tenantSlug",
     t.name AS "tenantName",
@@ -24,7 +25,7 @@ const AUTH_USER_SELECT = `
     to_char(b.opening_time, 'HH24:MI') AS "openingTime",
     to_char(b.closing_time, 'HH24:MI') AS "closingTime",
     COALESCE(b.working_days, ARRAY[]::text[]) AS "workingDays",
-    COALESCE(u.image_url, s.image_url) AS "imageUrl",
+    CASE WHEN r.slug = 'b2b_admin' AND t.logo_url IS NOT NULL THEN t.logo_url ELSE COALESCE(u.image_url, s.image_url) END AS "imageUrl",
     t.logo_url AS "logoUrl",
     t.contact_numbers AS "contactPhone"
   FROM users u
@@ -140,7 +141,7 @@ export async function updateAuthProfile(userId, tenantId, { fullName, email, ima
   const { rows } = await query(
     `
       WITH prev AS (
-        SELECT id, email FROM users WHERE id = $1 AND tenant_id = $2 FOR UPDATE
+        SELECT id, email, full_name, image_url FROM users WHERE id = $1 AND tenant_id = $2 FOR UPDATE
       )
       UPDATE users u
       SET
@@ -149,7 +150,10 @@ export async function updateAuthProfile(userId, tenantId, { fullName, email, ima
         image_url = COALESCE($5, u.image_url)
       FROM prev
       WHERE u.id = prev.id
-      RETURNING u.id, prev.email AS "previousEmail"
+      RETURNING u.id, prev.email AS "previousEmail",
+        prev.full_name IS DISTINCT FROM u.full_name AS "nameChanged",
+        lower(trim(prev.email)) IS DISTINCT FROM lower(trim(u.email)) AS "emailChanged",
+        prev.image_url IS DISTINCT FROM u.image_url AS "photoChanged"
     `,
     [userId, tenantId, fullName || null, email || null, imageUrl || null],
   )

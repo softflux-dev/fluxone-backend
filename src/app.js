@@ -66,7 +66,12 @@ app.use(
   }),
 )
 app.use(compression())
-app.use(express.json({ limit: '2mb' }))
+// 8 MB covers a 5 MB licence PDF sent as base64 (Flow 8 contract upload).
+// Creating a company and the requirement routes can carry 10 MB files as base64, so they get a larger limit.
+const jsonSmall = express.json({ limit: '8mb' })
+const jsonLarge = express.json({ limit: '50mb' })
+const LARGE_BODY_PATH = /^\/api\/super-admin\/(companies$|companies\/[^/]+\/requirements)/
+app.use((req, res, next) => (LARGE_BODY_PATH.test(req.path) ? jsonLarge : jsonSmall)(req, res, next))
 // Cap urlencoded bodies (was unlimited — DoS vector)
 app.use(express.urlencoded({ extended: true, limit: '2mb' }))
 app.use(morgan(isProd ? 'combined' : 'dev'))

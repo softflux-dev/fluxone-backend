@@ -1,3 +1,4 @@
+import { accountVerificationEndpoint, requireVerifiedAccountUpload } from '../../accountEmailVerification.routes.js'
 import { Router } from 'express'
 import {
   createStaff,
@@ -25,6 +26,7 @@ import {
 
 const router = Router()
 
+accountVerificationEndpoint(router, 'staff', requirePermission('staff:write'))
 router.get('/', requirePermission('staff:read'), validate(listStaffSchema), asyncHandler(staffList))
 // /export before /:id so "export" is not parsed as a UUID
 router.get(
@@ -36,6 +38,7 @@ router.get(
 router.post(
   '/',
   requirePermission('staff:write'),
+  requireVerifiedAccountUpload('staff'),
   upload.single('image'),
   validate(createStaffSchema),
   asyncHandler(createStaff),

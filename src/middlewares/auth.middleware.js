@@ -9,6 +9,7 @@ import {
 } from '../utils/sessionToken.util.js'
 import { error } from '../utils/response.util.js'
 import { TENANT_BLOCKED_MESSAGE } from '../config/constants.js'
+import { planPauseMessage } from '../modules/super-admin/billing/billing.planblock.js'
 
 export async function authMiddleware(req, res, next) {
   try {
@@ -43,6 +44,9 @@ export async function authMiddleware(req, res, next) {
       return error(res, 'Invalid or expired token', 401)
     }
 
+    if (!session.isActive && session.planBlockedBy) {
+      return error(res, await planPauseMessage(), 401)
+    }
     if (!session.isActive) {
       return error(res, 'Account deactivated. Contact your Branch Manager.', 401)
     }

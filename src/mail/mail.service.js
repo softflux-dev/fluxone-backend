@@ -11,6 +11,7 @@ import {
   buildAdminDetailsUpdatedEmail, buildChangeRejectedEmail, buildCompanyAccessEmail, buildNewChangeRequestEmail,
 } from './templates/superAdmin.email.js'
 import { buildPasswordResetOtpEmail } from './templates/password-reset-otp.email.js'
+import { buildAccountCreationOtpEmail } from './templates/account-creation-otp.email.js'
 import {
   buildPurchaseOrderInvoiceEmail,
   buildPurchaseOrderInvoiceSentBmEmail,
@@ -138,6 +139,10 @@ export async function sendPasswordResetOtpEmail(payload) {
   return sendMail({ to: payload.toEmail, subject, text, html })
 }
 
+export function sendInventoryLeaveEmail({ toEmail, title, body }) {
+  return sendMail({ to: toEmail, subject: title, text: body })
+}
+
 export async function sendLeaveRejectedEmail({ toEmail, leaveRef, decisionReason }) {
   const request = leaveRef ? `Your leave request ${leaveRef}` : 'Your leave request'
   const reason = decisionReason ? `\n\nReason: ${decisionReason}` : ''
@@ -192,4 +197,14 @@ export async function sendCompanyAccessEmail(payload) {
 export async function sendNewChangeRequestEmail({ toEmails, ...rest }) {
   const { subject, text, html } = buildNewChangeRequestEmail(rest)
   return Promise.all(toEmails.map((to) => sendMail({ to, subject, text, html })))
+}
+
+export function sendAccountCreationOtpEmail({ email, otp }) {
+  const { subject, text, html } = buildAccountCreationOtpEmail({ otp })
+  return sendMail({ to: email, subject, text, html })
+}
+
+// Billing emails (HTML with a plain-text part). Never throws: the billing change is already committed.
+export async function sendBillingEmail({ to, subject, text, html, attachments = [] }) {
+  return sendMail({ to, subject, text, html, attachments })
 }

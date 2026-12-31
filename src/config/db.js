@@ -26,6 +26,9 @@ export const pool = new Pool({
   ssl: isSupabase ? { rejectUnauthorized: false } : undefined,
 })
 
+// An idle connection dropped by the server must not crash the process; the pool replaces it.
+pool.on('error', (err) => console.error('[db] idle client error:', err.message))
+
 let keepAliveTimer = null
 
 function startPoolKeepAlive() {
@@ -103,6 +106,8 @@ export async function withTransaction(work) {
     console.error('Transaction error:', error)
     throw error
   } finally {
+    // A pooled client must never replay a previous transaction's stock notifications.
+    delete client.afterCommit
     // a dead connection must not go back into the pool
     if (!destroy) client.removeListener('error', onClientError)
     client.release(destroy)

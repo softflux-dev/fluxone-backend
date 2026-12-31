@@ -94,6 +94,7 @@ const createCompanyBody = z.object({
     .refine((value) => letters(value) > 0, 'Must include letters.')
     .refine((value) => letters(value) >= 2, 'Full name must include at least 2 letters.')
     .regex(/^[A-Za-z '\-.]*$/, 'Use only letters, spaces, hyphens, apostrophes, and periods.'),
+  emailVerificationId: z.uuid().optional(),
   adminEmail: english(190, 'Email').pipe(z.email('Enter a valid email address.')),
   adminPhone: companyPhone,
   adminDesignation: english(80, 'Designation').default(''),
@@ -105,7 +106,9 @@ const createCompanyBody = z.object({
   message: 'Choose a state or province for the selected country.',
 })
 
-export const createCompanySchema = wrap(createCompanyBody)
+// Add Company may save an Enterprise White-Label License with the company, in the same transaction (Flow 8.1).
+// The licence is checked by the billing service, so its fields are passed through here.
+export const createCompanySchema = wrap(createCompanyBody.extend({ enterpriseLicense: z.record(z.string(), z.any()).nullish(), requirement: z.record(z.string(), z.any()).nullish() }))
 export const updateCompanySchema = wrap(z.object({ ...companyFields, ...adminFields }), z.object({}), idParams)
 export const companyIdSchema = wrap(z.object({}), z.object({}), idParams)
 export const companyLookupSchema = wrap(z.object({}), z.object({}), companyLookupParams)

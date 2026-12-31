@@ -1,3 +1,4 @@
+import { assertWithinLimit } from '../../super-admin/billing/billing.usage.js'
 import crypto from 'crypto'
 import { purchasePriceUpdate } from './purchasePriceUpdate.js'
 import { tenantClientQuery, tenantQuery, withTransaction } from '../../../config/db.js'
@@ -1150,6 +1151,8 @@ export async function createVariantProduct(tenantId, payload) {
   if (!payload.branchId) throw httpError(422, 'branchId is required to create a product')
   const variants = Array.isArray(payload.variants) ? payload.variants : []
   if (!variants.length) throw httpError(422, 'Variant products require at least one combination')
+  // A variant product counts as one product (spec 2).
+  await assertWithinLimit(tenantId, 'maxProducts')
 
   try {
     const catalogMap = new Map()
@@ -1335,6 +1338,7 @@ export async function createProduct(tenantId, payload) {
     return createVariantProduct(tenantId, payload)
   }
 
+  await assertWithinLimit(tenantId, payload.type === 'bundle' ? 'maxBundles' : 'maxProducts')
   try {
     return await withTransaction(async (client) => {
       if (payload.categoryId || payload.subcategoryId) {
@@ -1369,7 +1373,7 @@ export async function createProduct(tenantId, payload) {
         sellingPrice = sellingFromPurchase(purchasePrice, profitPercent)
       }
 
-      purchasePrice = Math.round(Number(purchasePrice) || 0)
+      if (!isBundle) purchasePrice = Math.round(Number(purchasePrice) || 0)
       sellingPrice = Math.round(Number(sellingPrice) || 0)
       if (payload.type !== PRODUCT_TYPES.BUNDLE) {
         assertSellingGtePurchase(purchasePrice, sellingPrice, payload.name || 'Product')
@@ -1831,6 +1835,8 @@ export async function updateProduct(tenantId, id, payload, { branchId = null } =
       }
       // Ignore type on update so clients cannot mutate it via UPDATABLE_COLUMNS later
       if ('type' in payload) delete payload.type
+
+      if (existing.type === PRODUCT_TYPES.BUNDLE) delete payload.purchasePrice
 
       // Utilization-gated price: block purchase/sell changes while on-hand remains.
       if ('purchasePrice' in payload || 'sellingPrice' in payload) {

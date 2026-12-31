@@ -69,6 +69,7 @@ export async function findActiveByTokenHash(tokenHash) {
         s.last_seen_at AS "lastSeenAt",
         s.created_at AS "createdAt",
         u.is_active AS "isActive",
+        u.plan_blocked_by AS "planBlockedBy",
         u.branch_id AS "branchId",
         r.slug AS role,
         b.status AS "branchStatus",

@@ -37,9 +37,10 @@ import {
   isLoginLocked,
   recordLoginFailure,
 } from '../../services/authLockout.service.js'
-import { notifyEmailChanged } from '../notifications/notifications.service.js'
+import { notifyEmailChanged, notifyInventoryProfileChanged } from '../notifications/notifications.service.js'
 import { sendEmailUpdatedNotifications } from '../../mail/emailUpdated.service.js'
 import { assertIdentityAvailable } from '../../utils/identity.util.js'
+import { planPauseMessage } from '../super-admin/billing/billing.planblock.js'
 import { query as dbQuery } from '../../config/db.js'
 
 function publicUser(user) {
@@ -163,6 +164,9 @@ export async function login(req, res) {
           403,
         )
       }
+      if (!candidate.isActive && candidate.planBlockedBy) {
+        return fail(res, await planPauseMessage(), 403, { code: 'PLAN_BLOCKED' })
+      }
       if (!candidate.isActive) {
         await recordLoginFailure(loginId, ip)
         return fail(res, 'Account deactivated. Contact your administrator.', 403)
@@ -248,6 +252,7 @@ export async function updateMe(req, res) {
 
   // Capture the current email before any self-profile update so we can detect a change.
   const existingUser = await findAuthUserById(req.user.id, req.tenantId)
+  const changes = []
   let oldEmail = existingUser?.email || null
 
   try {
@@ -278,12 +283,16 @@ export async function updateMe(req, res) {
         imageUrl,
       })
       if (!updated) return fail(res, 'User not found', 404)
+      if (updated.nameChanged) changes.push('name')
+      if (updated.emailChanged) changes.push('email')
+      if (updated.photoChanged) changes.push('profile photo')
       oldEmail = updated.previousEmail || oldEmail // value read under the row lock
     }
 
     if (newPassword) {
       const nextHash = await bcrypt.hash(newPassword, BCRYPT_COST)
       await updatePasswordHash(req.user.id, req.tenantId, nextHash)
+      changes.push('password')
       // Password change → logout every device for this user.
       await revokeAllForUser(req.user.id, req.tenantId)
     }
@@ -294,11 +303,13 @@ export async function updateMe(req, res) {
   const user = await findAuthUserById(req.user.id, req.tenantId)
   if (!user) return fail(res, 'User not found', 404)
 
-  // Notify when the user's own email changed (BM -> tenant admins; IM -> branch BMs).
+  // Combine inventory profile edits into one branch notification.
   try {
     const newEmail = user.email || null
     const norm = (v) => String(v || '').trim().toLowerCase()
-    if (norm(oldEmail) !== norm(newEmail) && norm(newEmail) !== '') {
+    if (user.role === ROLES.INVENTORY_MANAGER) {
+      await notifyInventoryProfileChanged(req.tenantId, user, changes)
+    } else if (norm(oldEmail) !== norm(newEmail) && norm(newEmail) !== '') {
       await notifyEmailChanged(req.tenantId, {
         userName: user.fullName,
         role: user.role,
@@ -310,7 +321,7 @@ export async function updateMe(req, res) {
       })
     }
   } catch (notifyErr) {
-    console.error('Self-profile email-change notification failed:', notifyErr.message)
+    console.error('Self-profile notification failed:', notifyErr.message)
   }
 
   // Email notices (new address + tenant Admin); no-ops unless a BM/IM email really changed.
@@ -344,6 +355,13 @@ export async function changePassword(req, res) {
   const nextHash = await bcrypt.hash(newPassword, BCRYPT_COST)
   await updatePasswordHash(user.id, req.tenantId, nextHash)
   await revokeAllForUser(user.id, req.tenantId)
+  if (user.role === ROLES.INVENTORY_MANAGER) {
+    try {
+      await notifyInventoryProfileChanged(req.tenantId, user, ['password'])
+    } catch (notifyErr) {
+      console.error('Password-change notification failed:', notifyErr.message)
+    }
+  }
   return success(res, { updated: true })
 }
 

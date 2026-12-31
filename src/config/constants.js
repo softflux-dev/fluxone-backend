@@ -54,6 +54,7 @@ export const CONTROL_SOURCES = {
 
 // Stock Out history = POS sales + Adjustment stock-out reasons
 export const STOCK_OUT_LEDGER_TYPES = [
+  MOVEMENT_TYPES.ADJUSTMENT,
   MOVEMENT_TYPES.OUT,
   MOVEMENT_TYPES.DAMAGED,
   MOVEMENT_TYPES.EXPIRED,

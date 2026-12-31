@@ -1,19 +1,10 @@
 import rateLimit from 'express-rate-limit'
-import { RedisStore } from 'rate-limit-redis'
-import { getRedisClient } from '../config/redis.js'
+import { createRateLimitStore } from '../config/rateLimitStore.js'
 
 const windowMs = Number(process.env.RATE_LIMIT_WINDOW_MS || 15 * 60 * 1000)
 
 function createStore(prefix) {
-  const client = getRedisClient()
-  // No REDIS_URL → default memory store inside express-rate-limit
-  if (!client) return undefined
-
-  return new RedisStore({
-    prefix: `rl:${prefix}:`,
-    // ioredis queues commands until connected
-    sendCommand: (...args) => client.call(...args),
-  })
+  return createRateLimitStore(`rl:${prefix}:`)
 }
 
 function createLimiter(max, message, prefix) {
