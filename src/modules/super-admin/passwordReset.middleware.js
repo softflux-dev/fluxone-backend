@@ -1,21 +1,16 @@
 import rateLimit from 'express-rate-limit'
-import { RedisStore } from 'rate-limit-redis'
-import { getRedisClient } from '../../config/redis.js'
+import { createRateLimitStore } from '../../config/rateLimitStore.js'
 
 const emailKey = (req) => req.validated.body.email.toLowerCase()
 
 function limit(prefix, max, keyGenerator) {
-  const redis = getRedisClient()
   return rateLimit({
     windowMs: 15 * 60 * 1000,
     limit: max,
     standardHeaders: true,
     legacyHeaders: false,
     ...(keyGenerator && { keyGenerator }),
-    store: redis ? new RedisStore({
-      prefix: `rl:sa-recovery:${prefix}:`,
-      sendCommand: (...args) => redis.call(...args),
-    }) : undefined,
+    store: createRateLimitStore(`rl:sa-recovery:${prefix}:`),
     message: { success: false, data: null, error: 'Too many password reset requests. Please try again later.' },
   })
 }
