@@ -12,6 +12,7 @@ import * as passwordReset from './passwordReset.controller.js'
 import { recoveryLimits as recovery } from './passwordReset.middleware.js'
 import * as v from './superAdmin.validator.js'
 import billingRouter from './billing/billing.routes.js'
+import requirementsRouter from './requirements/requirements.routes.js'
 
 const router = Router()
 const h = asyncHandler
@@ -24,6 +25,7 @@ router.post('/auth/reset-password', recovery.resetIp, validate(v.resetPasswordSc
 // Everything below needs a Super Admin session.
 router.use(superAdminAuth, resolveWebRecordRequest)
 router.use('/billing', billingRouter)
+router.use('/companies', requirementsRouter)
 router.post('/auth/logout', h(c.logout))
 router.get('/auth/me', h(c.me))
 
