@@ -95,7 +95,8 @@ test('a next-cycle change is in force only from its date, once its invoice is pa
 
   // The billing date comes: the scheduled plan starts. Its invoice is not paid yet.
   await query(`UPDATE billing_subscriptions SET starts_at = now() - interval '1 hour' WHERE tenant_id = $1 AND status = 'scheduled'`, [t])
-  await s.listAssignments()
+  // Tests never run the background settle (settleSoon is off under node --test), so run it here and wait for it.
+  await s.settleBilling()
   assert.equal(await liveName(t), 'Cyc A', 'still the old plan until the new invoice is paid')
   assert.equal((await overLimitState(t)).keys.length, 0, 'still no window')
 
