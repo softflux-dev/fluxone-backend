@@ -380,7 +380,7 @@ export async function createEvaluation(
 }
 
 
-export async function listRoster(tenantId, { branchId, actorUserId }) {
+export async function listRoster(tenantId, { branchId, actorUserId, staffUserId = null }) {
   const { rows } = await tenantQuery(
     tenantId,
     `
@@ -424,11 +424,12 @@ export async function listRoster(tenantId, { branchId, actorUserId }) {
         AND (s.status = 'active' OR (s.status = 'inactive' AND l.id IS NOT NULL))
         AND (r.slug IS NULL OR r.slug <> $3)
         AND ($4::uuid IS NULL OR s.user_id IS DISTINCT FROM $4::uuid)
+        AND ($5::uuid IS NULL OR s.user_id = $5::uuid)
         AND (d.name IS NULL OR d.name !~* 'branch\\s*manager')
         AND (s.designation IS NULL OR s.designation !~* 'branch\\s*manager')
       ORDER BY u.full_name ASC
     `,
-    [branchId, ROLES.BRANCH_MANAGER, actorUserId || null],
+    [branchId, ROLES.BRANCH_MANAGER, actorUserId || null, staffUserId],
   )
 
   return rows.map((row) => {

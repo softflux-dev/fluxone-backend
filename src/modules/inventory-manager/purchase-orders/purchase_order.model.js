@@ -341,7 +341,7 @@ function normalizeCreator(employee) {
 
 export async function listPurchaseOrders(
   tenantId,
-  { q, supplierId, status, page = 1, limit = 8, branchId = null } = {},
+  { q, supplierId, status, from, to, reportScope, productSearch, categoryId, subcategoryId, variant, bundle, page = 1, limit = 8, branchId = null } = {},
 ) {
   const safePage = Math.max(1, Number(page) || 1)
   const safeLimit = Math.min(50, Math.max(1, Number(limit) || 8))
@@ -387,6 +387,7 @@ export async function listPurchaseOrders(
             AND poi.purchase_order_id = po.id
             AND poi.received_quantity < poi.quantity
         ) AS "hasRemainingQuantity",
+        matched.products AS "matchingProducts",
         count(*) OVER()::int AS "_total"
       FROM purchase_orders po
       LEFT JOIN users creator
@@ -398,6 +399,27 @@ export async function listPurchaseOrders(
         ORDER BY pos.sort_order ASC, pos.created_at ASC
         LIMIT 1
       ) first_pos ON true
+      LEFT JOIN LATERAL (
+        SELECT json_agg(json_build_object(
+          'id', i.id, 'name', concat_ws(' · ',p.name,nullif(p.variant_label,'')),
+          'code', coalesce(p.display_id,p.item_code), 'units', i.quantity,
+          'received', coalesce(i.received_quantity,0)
+        ) ORDER BY p.name,i.id) AS products
+        FROM purchase_order_items i
+        JOIN products p ON p.tenant_id=i.tenant_id AND p.id=i.product_id AND p.branch_id=po.branch_id
+        WHERE $10::text='approved' AND i.supplier_id=$3
+          AND i.tenant_id=po.tenant_id AND i.purchase_order_id=po.id
+          AND (p.type<>'variant' OR p.parent_id IS NOT NULL)
+          AND ($11::uuid IS NULL OR p.category_id=$11)
+          AND ($12::uuid IS NULL OR p.subcategory_id=$12)
+          AND ($13='all' OR ($13='products' AND p.parent_id IS NULL) OR ($13='variants' AND p.parent_id IS NOT NULL))
+          AND ($14='include' OR ($14='only' AND p.type='bundle') OR ($14='exclude' AND p.type<>'bundle'))
+          AND ($15::text='' OR EXISTS (
+            SELECT 1 FROM unnest(ARRAY[concat_ws(' · ',p.name,nullif(p.variant_label,'')),
+              p.display_id,p.item_code,p.barcode,coalesce(po.display_id,po.order_number),po.order_number]) AS fields(val)
+            WHERE strpos(lower(val),lower($15))>0
+          ))
+      ) matched ON true
       LEFT JOIN suppliers s
         ON s.id = COALESCE(first_pos.supplier_id, po.supplier_id)
        AND s.tenant_id = po.tenant_id
@@ -422,10 +444,17 @@ export async function listPurchaseOrders(
         )
         AND ($4::text IS NULL OR po.status = $4)
         AND ($5::uuid IS NULL OR po.branch_id = $5)
+        AND ($10::text IS DISTINCT FROM 'approved' OR $3::uuid IS NULL OR matched.products IS NOT NULL)
+        AND ($8::date IS NULL OR po.created_at::date >= $8)
+        AND ($9::date IS NULL OR po.created_at::date <= $9)
+        AND ($10::text IS NULL OR (po.status <> 'cancelled' AND
+          ($10 <> 'approved' OR po.status IN ('approved','partially_received','received'))))
       ORDER BY po.created_at DESC
       LIMIT $6 OFFSET $7
     `,
-    [q || null, supplierId || null, status || null, branchId || null, safeLimit, offset],
+    [q || null, supplierId || null, status || null, branchId || null, safeLimit, offset,
+      from || null, to || null, reportScope || null, categoryId || null, subcategoryId || null,
+      variant || 'all', bundle || 'include', productSearch || ''],
   )
 
   const total = rows[0]?._total || 0

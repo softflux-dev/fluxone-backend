@@ -6,7 +6,9 @@ import {
   stockMovementReport,
 } from './report.controller.js'
 import { asyncHandler } from '../../../middlewares/error.middleware.js'
-import { requirePermission } from '../../../middlewares/role.middleware.js'
+import { requirePermission, requireRoles } from '../../../middlewares/role.middleware.js'
+import { ROLES } from '../../../config/constants.js'
+import { analyticsSchema, inventoryAnalytics } from './inventoryAnalytics.js'
 import { validate } from '../../../middlewares/validate.middleware.js'
 import { reportQuerySchema } from './report.validator.js'
 
@@ -17,5 +19,6 @@ router.get('/inventory', validate(reportQuerySchema), asyncHandler(inventoryRepo
 router.get('/stock-movement', validate(reportQuerySchema), asyncHandler(stockMovementReport))
 router.get('/purchases', validate(reportQuerySchema), asyncHandler(purchaseReport))
 router.get('/low-stock', validate(reportQuerySchema), asyncHandler(lowStockReport))
+router.get('/:tab', requireRoles(ROLES.INVENTORY_MANAGER), validate(analyticsSchema), asyncHandler(inventoryAnalytics))
 
 export default router
