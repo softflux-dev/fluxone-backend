@@ -1,5 +1,6 @@
 import { tenantClientQuery, tenantQuery, withTransaction } from '../../../config/db.js'
 import { STOCK_PRODUCT_WHERE } from '../../dashboardStock.sql.js'
+import { bundleCapacity } from '../bundleCapacity.sql.js'
 import { CONTROL_SOURCES, MOVEMENT_TYPES, PRODUCT_TYPES } from '../../../config/constants.js'
 import { notifyInventoryManagersOfDailyItemOutOfStock } from '../../notifications/notifications.service.js'
 import { supersedePendingPriceChanges } from '../pricing-approvals/pricing.model.js'
@@ -1719,21 +1720,23 @@ export async function listThresholds(tenantId, { branchId = null, q = null } = {
         p.scale,
         p.variant_label AS "variantLabel",
         p.type AS "productType",
-        p.quantity,
-        p.reorder_point AS "reorderPoint",
+        CASE WHEN p.type='bundle' THEN 'bundle' WHEN p.parent_id IS NOT NULL THEN 'variant' ELSE 'single' END AS kind,
+        CASE WHEN p.type='bundle' THEN coalesce(parts.capacity,0) ELSE p.quantity END AS quantity,
+        CASE WHEN p.type='bundle' THEN 10 ELSE p.reorder_point END AS "reorderPoint",
         cat.name AS "categoryName",
         sub.name AS "subcategoryName"
       FROM products p
       LEFT JOIN categories cat ON cat.id = p.category_id AND cat.tenant_id = p.tenant_id
       LEFT JOIN categories sub ON sub.id = p.subcategory_id AND sub.tenant_id = p.tenant_id
-      ${STOCK_PRODUCT_WHERE}
+      ${bundleCapacity}
+      WHERE p.tenant_id=$1 AND ($2::uuid IS NULL OR p.branch_id=$2)
+        AND p.status='active' AND (p.type<>'variant' OR p.parent_id IS NOT NULL)
         AND (
           $3::text IS NULL
           OR p.name ILIKE '%' || $3 || '%'
           OR p.item_code ILIKE '%' || $3 || '%' OR p.display_id ILIKE '%' || $3 || '%' OR p.legacy_id ILIKE '%' || $3 || '%'
         )
-      ORDER BY p.name ASC
-      LIMIT 300
+      ORDER BY p.name ASC, p.id
     `,
     [branchId || null, q || null],
   )

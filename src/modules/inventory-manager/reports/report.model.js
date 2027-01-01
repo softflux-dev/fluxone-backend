@@ -1,3 +1,4 @@
+import { ACTIVE_SKU } from '../../dashboardStock.sql.js'
 import { tenantQuery } from '../../../config/db.js'
 
 function dateParams({ from, to, branchId } = {}) {
@@ -16,7 +17,7 @@ export async function inventoryReport(tenantId, { from, to, branchId = null } = 
         COALESCE(sum(p.quantity * p.purchase_price), 0)::numeric AS "totalPurchaseValue",
         COALESCE(sum(p.quantity * p.selling_price), 0)::numeric AS "totalSellingValue"
       FROM products p
-      WHERE p.tenant_id = $1
+      WHERE p.tenant_id = $1 AND ${ACTIVE_SKU}
         AND ($2::date IS NULL OR p.created_at::date >= $2::date)
         AND ($3::date IS NULL OR p.created_at::date <= $3::date)
         AND ($4::uuid IS NULL OR p.branch_id = $4)
@@ -43,7 +44,7 @@ export async function inventoryReport(tenantId, { from, to, branchId = null } = 
       FROM products p
       LEFT JOIN categories c ON c.id = p.category_id AND c.tenant_id = p.tenant_id
       LEFT JOIN categories sc ON sc.id = p.subcategory_id AND sc.tenant_id = p.tenant_id
-      WHERE p.tenant_id = $1
+      WHERE p.tenant_id = $1 AND ${ACTIVE_SKU}
         AND ($2::date IS NULL OR p.created_at::date >= $2::date)
         AND ($3::date IS NULL OR p.created_at::date <= $3::date)
         AND ($4::uuid IS NULL OR p.branch_id = $4)
@@ -186,8 +187,8 @@ export async function lowStockReport(tenantId, { branchId = null } = {}) {
         c.name AS "categoryName"
       FROM products p
       LEFT JOIN categories c ON c.id = p.category_id AND c.tenant_id = p.tenant_id
-      WHERE p.tenant_id = $1
-        AND p.quantity <= p.reorder_point
+      WHERE p.tenant_id = $1 AND ${ACTIVE_SKU}
+        AND (p.quantity <= 0 OR p.quantity <= p.reorder_point)
         AND ($2::uuid IS NULL OR p.branch_id = $2)
       ORDER BY p.quantity ASC, p.name
     `,

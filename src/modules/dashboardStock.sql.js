@@ -1,8 +1,10 @@
+export const ACTIVE_SKU = "p.status = 'active' AND p.type <> 'bundle' AND (p.type <> 'variant' OR p.parent_id IS NOT NULL)"
+
 // Both dashboards bind tenant ID as $1 and the authorized branch (or null) as $2.
 export const STOCK_PRODUCT_WHERE = `
   WHERE p.tenant_id = $1
     AND ($2::uuid IS NULL OR p.branch_id = $2)
-    AND p.status = 'active'
+    AND ${ACTIVE_SKU}
 `
 
 export const DASHBOARD_PRODUCTS_SQL = `FROM products p ${STOCK_PRODUCT_WHERE}`

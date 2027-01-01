@@ -51,6 +51,14 @@ export const listOrdersSchema = z.object({
     q: z.string().optional(),
     supplierId: z.string().uuid().optional(),
     status: orderStatusEnum.optional(),
+    from:z.string().date().optional(),
+    to:z.string().date().optional(),
+    productSearch: z.string().trim().max(200).optional(),
+    categoryId: z.string().uuid().optional(),
+    subcategoryId: z.string().uuid().optional(),
+    variant: z.enum(['all','products','variants']).optional(),
+    bundle: z.enum(['include','only','exclude']).optional(),
+    reportScope:z.enum(['requests','approved']).optional(),
   }),
 })
 
